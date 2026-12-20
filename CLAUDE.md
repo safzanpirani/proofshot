@@ -15,7 +15,9 @@ pnpm dev               # Watch mode build
 ```
 src/
 ├── cli.ts                  # Commander.js command registration
-├── commands/               # One file per CLI command (install, start, stop, exec, diff, pr, clean)
+├── commands/               # One file per CLI command (install, start, stop, exec, run, compare, diff, pr, clean, doctor)
+├── scenario/               # One JSON scenario format and its step runner, shared by `run` and `compare`
+├── compare/                # Two-commit isolation (ovnfs or git worktree) and the proof verdict
 ├── browser/                # agent-browser CLI wrappers (session, capture, interact, navigate)
 ├── server/                 # Dev server detection, startup, port waiting
 ├── session/state.ts        # Atomic session state, start lock, and custom-output pointer
@@ -40,7 +42,8 @@ src/
 1. `proofshot start` — claims the session, optionally spawns the dev server, opens the browser, starts recording, saves session state, and writes `metadata.json`
 2. `proofshot exec <args>` — forwards argv to `agent-browser` and appends the outcome to `session-log.jsonl`
 3. `proofshot stop` — collects evidence, validates and optionally trims the video, writes structured and human-readable results, cleans up owned resources, and clears safe session state
-4. `proofshot pr [number]` — matches sessions to the current revision, rejects incomplete or stale proof by default, uploads complete artifact sets, and posts a PR comment
+4. `proofshot pr [number]` — matches sessions to the current revision, rejects incomplete or stale proof by default, uploads complete artifact sets, and posts a PR comment. With `--session <compare run>` it posts the before/after section and refuses unproven (exit 1) or stale (exit 4) runs
+5. `proofshot compare <scenario>` — replays one scenario on isolated checkouts of `--base` and `--head`; proven only when the expected check is the only base failure and head passes the same ordered checks. Exit codes: 0 proven, 1 not proven, 2 infrastructure, 3 invalid input, 4 stale, 5 inconsistent repeats. Verdict logic and its tests live in `src/compare/verdict*.ts`
 
 ## Adding a new command
 
