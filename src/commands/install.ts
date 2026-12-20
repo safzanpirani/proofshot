@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as readline from 'readline';
 import { execSync } from 'child_process';
 import chalk from 'chalk';
-import { readBundledSkill, getInlineSkillContent } from '../utils/skills.js';
+import { readBundledSkill, readBundledReferences, getInlineSkillContent } from '../utils/skills.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -313,11 +313,23 @@ function installForTool(tool: ToolDefinition, force: boolean): InstallResult {
   try {
     fs.mkdirSync(targetDir, { recursive: true });
 
-    if (tool.skillTarget.strategy === 'file') {
-      return installFile(tool, targetPath, content, force);
-    } else {
-      return installAppend(tool, targetPath, content, force);
+    if (tool.skillTarget.strategy === 'append') return installAppend(tool, targetPath, content, force);
+    const result = installFile(tool, targetPath, content, force);
+    if (result.status === 'failed' || path.basename(targetPath) !== 'SKILL.md') return result;
+    // A skill directory also carries the references SKILL.md links to.
+    let changed = false;
+    for (const reference of readBundledReferences()) {
+      const referencePath = path.join(targetDir, reference.relativePath);
+      const existing = fs.existsSync(referencePath) ? fs.readFileSync(referencePath, 'utf-8') : null;
+      if (existing === reference.content) continue;
+      if (existing !== null && !force) {
+        return { ...result, status: 'failed', path: referencePath, message: 'Installed reference differs from the bundled workflow; use --force to replace it' };
+      }
+      fs.mkdirSync(path.dirname(referencePath), { recursive: true });
+      fs.writeFileSync(referencePath, reference.content);
+      changed = true;
     }
+    return changed && result.status === 'skipped' ? { ...result, status: 'updated', message: undefined } : result;
   } catch (error: any) {
     return {
       tool: tool.name,

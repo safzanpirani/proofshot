@@ -141,13 +141,17 @@ proofshot install --force        # Overwrite existing installations
 Start a verification session: browser, recording, error capture.
 
 ```bash
-proofshot start                                        # Server already running
+proofshot start --port 3000                            # Server already running on :3000
 proofshot start --run "npm run dev" --port 3000         # Start and capture server
 proofshot start --description "Verify checkout flow"    # Add description to report
 proofshot start --url http://localhost:3000/login       # Open specific URL
 proofshot start --headed                                # Show browser (debugging)
-proofshot start --force                                 # Override a stale session from a previous crash
 proofshot start --run "npm run dev" --take-port         # Deliberately take an occupied port
+```
+
+Without `--run`, ProofShot refuses to start unless a server already listens on the port, and the proof has no server log. A session left behind by a crash (its browser and server are gone) is cleared automatically on the next `start`; a session that still owns a browser or server needs `proofshot stop`.
+
+When `agent-browser` reports that it has no browser, ProofShot passes an installed system Chrome or Chromium. `proofshot doctor` shows which browser a session will use.
 ```
 
 You can also configure browser launch behavior in `proofshot.config.json`:
@@ -182,9 +186,10 @@ When a ProofShot session is active, `proofshot exec` reuses the same isolated `a
 
 ```bash
 proofshot exec click @e3
-proofshot exec screenshot step-checkout.png
+proofshot exec screenshot step-checkout          # saved as step-checkout.png
 proofshot screenshot cropped.png --viewport-only
-proofshot assert visible "Checkout"
+proofshot assert visible "Checkout" --name checkout-visible
+proofshot assert eval "document.title === 'Cart'"
 proofshot assert no-console-errors
 ```
 
@@ -204,6 +209,7 @@ Upload session artifacts to GitHub and post a verification comment on the PR. Fi
 proofshot pr              # Latest session matching current HEAD
 proofshot pr 42           # Target a specific PR
 proofshot pr --session ./proofshot-artifacts/session-name
+proofshot pr --session ./proofshot-artifacts/compare/<run>   # Post a proven compare run as before/after
 proofshot pr --all-sessions --sha HEAD
 proofshot pr --dry-run    # Preview the markdown without posting
 proofshot pr --upload-provider github-web-attachments  # Use GitHub's internal attachment flow
@@ -214,6 +220,8 @@ By default, ProofShot uses the official GitHub repository contents API and uploa
 The `github-web-attachments` provider is still available for inline GitHub-hosted media, but it relies on GitHub's internal web upload endpoint and may reject browser-based `gh auth login` OAuth sessions.
 
 Converts `.webm` video to `.mp4` if `ffmpeg` is available.
+
+For a compare run, `proofshot pr` posts the expected check's before and after screenshots, the pixel diff, both recordings, the check table and a rerun command. It refuses a run that is not proven (exit 1) and a run whose head commit is not the PR's head (exit 4).
 
 ### `proofshot clean`
 
@@ -227,7 +235,7 @@ proofshot clean --trash --older-than 4w
 
 ### `proofshot doctor`
 
-Print the current ProofShot environment, including config path, browser mode, viewport, installed binaries, and any active session.
+Print the current ProofShot environment: config path, browser mode, viewport, installed binaries, the browser agent-browser will launch, any active session, and whether the installed Claude and Codex skills match this version (with the command that fixes a mismatch).
 
 ```bash
 proofshot doctor
@@ -236,11 +244,35 @@ proofshot doctor --json
 
 ### `proofshot run`
 
-Run a repeatable scenario with viewports, assertions, screenshots, and error policies.
+Run a repeatable scenario with viewports, named checks, screenshots, and error policies. A scenario with `start` serves the app on a free port passed as `$PORT`; a scenario with `run` and `port` keeps a fixed port.
 
 ```bash
 proofshot run proofshot.scenario.json
 ```
+
+### `proofshot compare`
+
+Prove that a commit fixes a bug. ProofShot checks out the base and head commits, installs and serves each on its own port with its own browser session, replays one scenario on both, and reports **proven** only when the expected check is the only failing check on base and every check passes on head, in the same order.
+
+```bash
+proofshot compare .proofshot/save-settings.json --base origin/main --head HEAD --expect saved-status --repeat 2
+```
+
+```json
+{
+  "start": "npm ci && npm run dev -- --port $PORT --strictPort",
+  "ready": { "path": "/", "timeoutSec": 600 },
+  "url": "/settings",
+  "expected": "saved-status",
+  "steps": [
+    { "exec": ["fill", "#display-name", "Ada"] },
+    { "exec": ["click", "button[type=submit]"] },
+    { "check": "saved-status", "visible": "Saved" }
+  ]
+}
+```
+
+Exit codes: `0` proven, `1` not proven, `2` infrastructure failure (checkout, server, browser or step), `3` invalid input, `4` stale, `5` inconsistent repeats. Each side is a normal ProofShot session under one run directory with a `compare.html` page that pairs screenshots with pixel diffs and shows both videos. The full scenario format is in [skills/references/compare.md](skills/references/compare.md).
 
 ## Supported Agents
 
