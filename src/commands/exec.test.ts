@@ -104,6 +104,18 @@ describe('resolveScreenshotPath', () => {
       '--full',
     ]);
   });
+
+  it('names an extensionless screenshot as a PNG so stop, the viewer and pr count it', () => {
+    expect(resolveScreenshotPath(['screenshot', 'archive'], '/tmp/proofshot-session')).toEqual([
+      'screenshot',
+      '/tmp/proofshot-session/archive.png',
+      '--full',
+    ]);
+    expect(resolveScreenshotPath(['screenshot', '/tmp/out/final', '--viewport-only'], '/tmp/proofshot-session')).toEqual([
+      'screenshot',
+      '/tmp/out/final.png',
+    ]);
+  });
 });
 
 describe('describeSelectorSyntaxError', () => {

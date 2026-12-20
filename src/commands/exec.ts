@@ -79,7 +79,9 @@ export function loadSessionLog(sessionDir: string): SessionLogEntry[] {
 
 /**
  * For screenshot commands, resolve relative paths into the session directory
- * so agents can just say `proofshot exec screenshot step-name.png`.
+ * so agents can just say `proofshot exec screenshot step-name`. A name without
+ * an extension gets `.png`: agent-browser writes PNG either way, and `stop`, the
+ * viewer and `pr` only count `.png` files.
  */
 export function resolveScreenshotPath(args: string[], sessionDir: string): string[] {
   if (args[0] !== 'screenshot' || args.length < 2) return args;
@@ -104,11 +106,8 @@ export function resolveScreenshotPath(args: string[], sessionDir: string): strin
   const screenshotPath = positional.at(-1);
   if (!screenshotPath) return withMode;
 
-  // If it's already absolute, leave it alone
-  if (path.isAbsolute(screenshotPath)) return withMode;
-
-  // Resolve relative to session dir
-  const resolved = path.join(sessionDir, screenshotPath);
+  const named = path.extname(screenshotPath) ? screenshotPath : `${screenshotPath}.png`;
+  const resolved = path.isAbsolute(named) ? named : path.join(sessionDir, named);
   return withMode.map((arg) => arg === screenshotPath ? resolved : arg);
 }
 
