@@ -12,7 +12,9 @@ import {
   postPRComment,
 } from '../utils/github.js';
 import { findSessionsForBranch, loadMetadata } from '../session/metadata.js';
-import { formatPRComment, type PRCommentData } from '../artifacts/pr-format.js';
+import { formatCompareComment, formatPRComment, type CompareCommentData, type PRCommentData } from '../artifacts/pr-format.js';
+import { readCompareManifest, type CompareManifest } from './compare.js';
+import { EXIT_CODES } from '../compare/verdict.js';
 
 interface PROptions {
   prNumber?: string;
@@ -152,6 +154,12 @@ export async function prCommand(options: PROptions): Promise<void> {
   const uploadProvider = normalizeUploadProvider(options.uploadProvider);
   const artifactsBranch = options.artifactsBranch || 'proofshot-artifacts';
 
+  const compare = options.session ? readCompareManifest(path.resolve(options.session)) : null;
+  if (compare) {
+    process.exitCode = await prCompareCommand(path.resolve(options.session!), compare, { ...options, uploadProvider, artifactsBranch });
+    return;
+  }
+
   // 1. Determine current branch
   let branch: string;
   try {
@@ -261,30 +269,7 @@ export async function prCommand(options: PROptions): Promise<void> {
       : 'passed';
 
   // 4. Convert .webm → .mp4 if ffmpeg is available
-  if (videoPath && videoPath.endsWith('.webm')) {
-    const mp4Path = videoPath.replace(/\.webm$/, '.mp4');
-    if (fs.existsSync(mp4Path)) {
-      videoPath = mp4Path;
-    } else {
-      try {
-        execFileSync('ffmpeg', ['-version'], { stdio: 'pipe' });
-        console.log(chalk.dim('Converting video to .mp4...'));
-        execFileSync('ffmpeg', [
-          '-i', videoPath,
-          '-c:v', 'libx264',
-          '-preset', 'fast',
-          '-crf', '23',
-          '-an',
-          mp4Path,
-        ], { stdio: 'pipe', timeout: 120000 });
-        videoPath = mp4Path;
-        console.log(chalk.green('✓') + ' Video converted to .mp4');
-      } catch {
-        if (fs.existsSync(mp4Path)) fs.unlinkSync(mp4Path);
-        console.log(chalk.dim('Video conversion unavailable — uploading .webm directly'));
-      }
-    }
-  }
+  if (videoPath) videoPath = videoForUpload(videoPath);
 
   // 5. For --dry-run, generate markdown with placeholder URLs (no GitHub dependency)
   if (options.dryRun) {
@@ -443,4 +428,128 @@ function normalizeUploadProvider(provider?: string): GitHubUploadProvider {
       ` Invalid upload provider "${provider}". Use "repo-contents" or "github-web-attachments".`,
   );
   process.exit(1);
+}
+
+/** Convert a WebM recording to MP4 when ffmpeg can; GitHub plays MP4 inline. */
+function videoForUpload(videoPath: string): string {
+  if (!videoPath.endsWith('.webm')) return videoPath;
+  const mp4Path = videoPath.replace(/\.webm$/, '.mp4');
+  if (fs.existsSync(mp4Path)) return mp4Path;
+  try {
+    execFileSync('ffmpeg', ['-version'], { stdio: 'pipe' });
+    console.log(chalk.dim('Converting video to .mp4...'));
+    execFileSync('ffmpeg', [
+      '-i', videoPath,
+      '-c:v', 'libx264',
+      '-preset', 'fast',
+      '-crf', '23',
+      '-an',
+      mp4Path,
+    ], { stdio: 'pipe', timeout: 120000 });
+    console.log(chalk.green('✓') + ' Video converted to .mp4');
+    return mp4Path;
+  } catch {
+    if (fs.existsSync(mp4Path)) fs.unlinkSync(mp4Path);
+    console.log(chalk.dim('Video conversion unavailable — uploading .webm directly'));
+    return videoPath;
+  }
+}
+
+/** The PR's head commit: GitHub's view when a PR is named, else the local revision. */
+function prHeadSha(options: PROptions, prNumber: number | null): string {
+  if (prNumber !== null) {
+    return execFileSync('gh', ['pr', 'view', String(prNumber), '--json', 'headRefOid', '-q', '.headRefOid'], {
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+  }
+  return execFileSync('git', ['rev-parse', '--verify', `${options.sha || 'HEAD'}^{commit}`], {
+    encoding: 'utf-8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+}
+
+/**
+ * Publish a compare run. Refuses a run that is not proven (exit 1) or whose
+ * head is not the PR's head (exit 4); never posts without the explicit command.
+ */
+async function prCompareCommand(
+  runDir: string,
+  manifest: CompareManifest,
+  options: PROptions & { uploadProvider: GitHubUploadProvider; artifactsBranch: string },
+): Promise<number> {
+  if (manifest.outcome !== 'proven') {
+    console.error(chalk.red('✗') + ` This compare run is ${manifest.outcome} (${manifest.reason}). Only a proven run can be posted.`);
+    return EXIT_CODES['not-proven'];
+  }
+  const prNumber = options.dryRun ? null : getPRNumber(options.prNumber);
+  const headSha = prHeadSha(options, prNumber);
+  if (manifest.head.sha !== headSha) {
+    console.error(
+      chalk.red('✗') +
+        ` Stale proof: the run tested head ${manifest.head.sha.slice(0, 12)}, but ${prNumber === null ? 'the current revision' : `PR #${prNumber}`} is at ${headSha.slice(0, 12)}.\n` +
+        chalk.dim('Run proofshot compare again for the current head.'),
+    );
+    return EXIT_CODES.stale;
+  }
+  const last = manifest.rounds.at(-1)!;
+  const expectedShot = last.diffs.find((diff) => diff.name.endsWith(`check-${manifest.expected}.png`));
+  const files: Record<string, string> = {};
+  if (expectedShot) {
+    files.before = path.join(runDir, expectedShot.base);
+    files.after = path.join(runDir, expectedShot.head);
+    if (expectedShot.diff) files.diff = path.join(runDir, expectedShot.diff);
+  }
+  if (last.base.video) files.baseVideo = videoForUpload(path.join(runDir, last.base.video));
+  if (last.head.video) files.headVideo = videoForUpload(path.join(runDir, last.head.video));
+
+  const data: CompareCommentData = {
+    expected: manifest.expected,
+    reason: manifest.reason,
+    description: manifest.scenario.description,
+    baseSha: manifest.base.sha,
+    headSha: manifest.head.sha,
+    rounds: manifest.rounds.length,
+    checks: last.head.checks.map((check, index) => ({
+      name: check.name,
+      basePassed: last.base.checks[index]?.passed ?? null,
+      headPassed: check.passed,
+    })),
+    rerun: manifest.scenario.atHead && manifest.scenario.sourcePath
+      ? `proofshot compare ${manifest.scenario.sourcePath} --base ${manifest.base.sha} --head ${manifest.head.sha} --expect ${manifest.expected}${manifest.repeat > 1 ? ` --repeat ${manifest.repeat}` : ''}`
+      : null,
+    urls: {},
+  };
+
+  if (options.dryRun) {
+    for (const [key, file] of Object.entries(files)) data.urls[key] = `https://github.com/user-attachments/assets/<${path.basename(path.dirname(file))}/${path.basename(file)}>`;
+    console.log(chalk.yellow('--- Dry run (not posted) ---'));
+    console.log(formatCompareComment(data));
+    return 0;
+  }
+
+  const token = getGitHubToken();
+  const repoInfo = await getRepoInfo(token);
+  const uploadRoot = buildUploadRoot(`compare-${manifest.expected}`, prNumber!, manifest.head.sha);
+  const uploaded = await uploadAssets({
+    filePaths: Object.values(files),
+    token,
+    repo: repoInfo,
+    uploadProvider: options.uploadProvider,
+    uploadRoot,
+    artifactsBranch: options.artifactsBranch,
+    onProgress: (current, total, fileName) => console.log(chalk.dim(`  [${current}/${total}] ${fileName}`)),
+  });
+  for (const [key, file] of Object.entries(files)) {
+    const asset = uploaded.get(file);
+    if (!asset) {
+      console.error(chalk.red('✗') + ` Upload failed for ${path.basename(file)}. PR comment was not posted.`);
+      return 1;
+    }
+    data.urls[key] = asset.url;
+  }
+  data.videoLinksOnly = options.uploadProvider === 'repo-contents';
+  postPRComment(prNumber!, formatCompareComment(data));
+  console.log(chalk.green.bold(`✅ Posted ProofShot before/after proof to PR #${prNumber}`));
+  return 0;
 }

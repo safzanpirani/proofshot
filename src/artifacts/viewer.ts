@@ -1,6 +1,30 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { readSessionLog, type SessionLogEntry } from '../commands/exec.js';
+import type { CompareManifest, CompareSide } from '../commands/compare.js';
+
+/** Page chrome shared by the session viewer and the compare viewer. */
+const BASE_STYLES = `    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, sans-serif;
+      background: #0d1117;
+      color: #c9d1d9;
+      min-height: 100vh;
+    }
+
+    .header {
+      padding: 24px 32px;
+      border-bottom: 1px solid #21262d;
+      background: #161b22;
+    }
+
+    .header h1 {
+      font-size: 20px;
+      font-weight: 600;
+      color: #f0f6fc;
+      margin-bottom: 8px;
+    }`;
 
 export interface TimestampedLogEntry {
   text: string;
@@ -270,27 +294,7 @@ export function generateViewer(data: ViewerData): string {
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ProofShot — Verification Report</title>
   <style>
-    * { margin: 0; padding: 0; box-sizing: border-box; }
-
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, sans-serif;
-      background: #0d1117;
-      color: #c9d1d9;
-      min-height: 100vh;
-    }
-
-    .header {
-      padding: 24px 32px;
-      border-bottom: 1px solid #21262d;
-      background: #161b22;
-    }
-
-    .header h1 {
-      font-size: 20px;
-      font-weight: 600;
-      color: #f0f6fc;
-      margin-bottom: 8px;
-    }
+${BASE_STYLES}
 
     .header .description {
       font-size: 14px;
@@ -1491,5 +1495,199 @@ export function writeViewer(
   const html = generateViewer({ ...data, entries });
   const viewerPath = path.join(outputDir, 'viewer.html');
   fs.writeFileSync(viewerPath, html);
+  return viewerPath;
+}
+
+const OUTCOME_LABELS: Record<CompareManifest['outcome'], { text: string; tone: 'pass' | 'warn' | 'fail' }> = {
+  proven: { text: 'Proven', tone: 'pass' },
+  'not-proven': { text: 'Not proven', tone: 'warn' },
+  infrastructure: { text: 'Infrastructure failure', tone: 'fail' },
+  invalid: { text: 'Invalid input', tone: 'fail' },
+  stale: { text: 'Stale', tone: 'fail' },
+  inconsistent: { text: 'Inconsistent', tone: 'fail' },
+};
+
+function relativeLink(href: string, label: string): string {
+  return `<a href="./${escapeHtml(href)}">${escapeHtml(label)}</a>`;
+}
+
+function sideOutcome(side: CompareSide): string {
+  if (side.error) return `<span class="tone-fail">${escapeHtml(side.error.stage)} failure</span>`;
+  const failed = side.checks.filter((check) => !check.passed).length;
+  return failed === 0
+    ? '<span class="tone-pass">all checks pass</span>'
+    : `<span class="tone-warn">${failed} failing check${failed === 1 ? '' : 's'}</span>`;
+}
+
+function sideLinks(side: CompareSide): string {
+  if (side.error?.stage === 'skipped') return '<span class="muted">not run</span>';
+  const links = [
+    side.viewer ? relativeLink(side.viewer, 'session viewer') : '',
+    relativeLink(`${side.dir}/server.log`, 'server.log'),
+    relativeLink(`${side.dir}/proofshot.log`, 'proofshot.log'),
+  ].filter(Boolean);
+  return links.join(' · ');
+}
+
+/** One page for a compare run: verdict, checks per side, paired screenshots with pixel diffs, both videos. */
+export function generateCompareViewer(manifest: CompareManifest): string {
+  const label = OUTCOME_LABELS[manifest.outcome];
+  const last = manifest.rounds.at(-1);
+  const isExpected = (name: string) => name === manifest.expected || name.endsWith(`/${manifest.expected}`);
+  const mark = (passed: boolean | undefined) => passed === undefined
+    ? '<span class="muted">not run</span>'
+    : passed ? '<span class="tone-pass">pass</span>' : '<span class="tone-fail">fail</span>';
+
+  const roundsRows = manifest.rounds.map((round) => `<tr>
+        <td>${round.round}</td>
+        <td>${escapeHtml(round.order.join(' → '))}</td>
+        <td>${sideOutcome(round.base)}</td>
+        <td>${sideOutcome(round.head)}</td>
+        <td>${escapeHtml(round.verdict.outcome)} <span class="muted">(${escapeHtml(round.verdict.detail)})</span></td>
+      </tr>`).join('\n      ');
+
+  const checkNames = last ? [...new Set([...last.base.checks, ...last.head.checks].map((check) => check.name))] : [];
+  const checksRows = checkNames.map((name) => {
+    const before = last!.base.checks.find((check) => check.name === name);
+    const after = last!.head.checks.find((check) => check.name === name);
+    return `<tr class="${isExpected(name) ? 'expected' : ''}">
+        <td><code>${escapeHtml(name)}</code>${isExpected(name) ? ' <span class="pill">expected</span>' : ''}</td>
+        <td>${escapeHtml(after?.type ?? before?.type ?? '')}</td>
+        <td>${mark(before?.passed)}<div class="muted small">${escapeHtml(before?.message ?? '')}</div></td>
+        <td>${mark(after?.passed)}<div class="muted small">${escapeHtml(after?.message ?? '')}</div></td>
+      </tr>`;
+  }).join('\n      ');
+
+  const errors = last
+    ? [last.base, last.head].filter((side) => side.error).map((side) => `<div class="error-box">
+      <strong>${side.role === 'base' ? 'Base' : 'Head'} ${escapeHtml(side.sha.slice(0, 12))} stopped at ${escapeHtml(side.error!.stage)}</strong>
+      <pre>${escapeHtml(side.error!.message)}</pre>
+      <div class="small">${sideLinks(side)}</div>
+    </div>`).join('\n    ')
+    : '';
+
+  const renderShot = (diff: CompareManifest['rounds'][number]['diffs'][number], expected: boolean) => {
+    const changed = diff.mismatchPercent === null ? 'not comparable' : `${diff.mismatchPercent.toFixed(2)}% of pixels differ`;
+    return `<section class="shot${expected ? ' expected' : ''}">
+      <h3><code>${escapeHtml(diff.name)}</code> <span class="muted">${escapeHtml(changed)}</span></h3>
+      <div class="triptych">
+        <figure><figcaption>Base</figcaption><a href="./${escapeHtml(diff.base)}"><img src="./${escapeHtml(diff.base)}" alt="Base ${escapeHtml(diff.name)}"></a></figure>
+        <figure><figcaption>Head</figcaption><a href="./${escapeHtml(diff.head)}"><img src="./${escapeHtml(diff.head)}" alt="Head ${escapeHtml(diff.name)}"></a></figure>
+        <figure><figcaption>Pixel diff</figcaption>${diff.diff
+          ? `<a href="./${escapeHtml(diff.diff)}"><img src="./${escapeHtml(diff.diff)}" alt="Diff ${escapeHtml(diff.name)}"></a>`
+          : `<p class="muted">${escapeHtml(diff.note ?? 'unavailable')}</p>`}</figure>
+      </div>
+    </section>`;
+  };
+  // The expected check's pair is the proof; other pairs stay one click away.
+  const diffs = last?.diffs ?? [];
+  const expectedDiffs = diffs.filter((diff) => diff.name.endsWith(`check-${manifest.expected}.png`));
+  const otherDiffs = diffs.filter((diff) => !expectedDiffs.includes(diff));
+  const shots = [
+    ...expectedDiffs.map((diff) => renderShot(diff, true)),
+    otherDiffs.length ? `<details><summary>${otherDiffs.length} more screenshot pair${otherDiffs.length === 1 ? '' : 's'}</summary>
+    ${otherDiffs.map((diff) => renderShot(diff, false)).join('\n    ')}
+    </details>` : '',
+  ].filter(Boolean).join('\n    ');
+
+  const video = (side: CompareSide) => `<figure>
+        <figcaption>${side.role === 'base' ? 'Base' : 'Head'} <code>${escapeHtml(side.sha.slice(0, 12))}</code> · ${sideLinks(side)}</figcaption>
+        ${side.video ? `<video src="./${escapeHtml(side.video)}" controls preload="metadata"></video>` : '<p class="muted">No video recorded</p>'}
+      </figure>`;
+
+  const warnings = manifest.warnings.length
+    ? `<ul class="warnings">${manifest.warnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join('')}</ul>`
+    : '';
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ProofShot compare — ${escapeHtml(label.text)}</title>
+  <style>
+${BASE_STYLES}
+    .verdict { display: inline-block; padding: 4px 12px; border-radius: 6px; font-weight: 600; font-size: 13px; margin-right: 10px; }
+    .verdict.pass { background: rgba(63, 185, 80, 0.12); color: #3fb950; border: 1px solid rgba(63, 185, 80, 0.3); }
+    .verdict.warn { background: rgba(210, 153, 34, 0.12); color: #d29922; border: 1px solid rgba(210, 153, 34, 0.3); }
+    .verdict.fail { background: rgba(248, 81, 73, 0.12); color: #f85149; border: 1px solid rgba(248, 81, 73, 0.3); }
+    .reason { font-size: 15px; color: #f0f6fc; }
+    .meta { margin-top: 10px; font-size: 12px; color: #8b949e; }
+    main { padding: 24px 32px; display: grid; gap: 28px; }
+    h2 { font-size: 14px; color: #f0f6fc; margin-bottom: 10px; font-weight: 600; }
+    h3 { font-size: 13px; color: #c9d1d9; margin-bottom: 8px; font-weight: 500; }
+    table { border-collapse: collapse; width: 100%; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #21262d; vertical-align: top; }
+    th { color: #8b949e; font-weight: 500; }
+    tr.expected td { background: rgba(56, 139, 253, 0.06); }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .pill { font-size: 11px; color: #58a6ff; border: 1px solid rgba(56, 139, 253, 0.4); border-radius: 10px; padding: 0 6px; }
+    .tone-pass { color: #3fb950; } .tone-warn { color: #d29922; } .tone-fail { color: #f85149; }
+    .muted { color: #8b949e; } .small { font-size: 12px; margin-top: 3px; }
+    a { color: #58a6ff; text-decoration: none; } a:hover { text-decoration: underline; }
+    .warnings { list-style: none; font-size: 12px; color: #d29922; display: grid; gap: 4px; margin-top: 10px; }
+    .error-box { border: 1px solid rgba(248, 81, 73, 0.35); border-radius: 8px; padding: 12px; font-size: 13px; }
+    .error-box pre { white-space: pre-wrap; margin: 8px 0; color: #f0f6fc; font-size: 12px; }
+    .shot { border: 1px solid #21262d; border-radius: 8px; padding: 12px; }
+    details { display: grid; gap: 12px; } details > summary { cursor: pointer; font-size: 13px; color: #8b949e; margin-bottom: 12px; }
+    details > .shot + .shot { margin-top: 12px; }
+    .shot.expected { border-color: rgba(56, 139, 253, 0.5); }
+    .triptych, .videos { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+    figure { display: grid; gap: 6px; align-content: start; }
+    figcaption { font-size: 12px; color: #8b949e; }
+    figure img, figure video { width: 100%; border-radius: 6px; border: 1px solid #21262d; background: #000; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>ProofShot compare</h1>
+    <p><span class="verdict ${label.tone}">${escapeHtml(label.text)}</span><span class="reason">${escapeHtml(manifest.reason)}</span></p>
+    <p class="meta">
+      Expected check <code>${escapeHtml(manifest.expected)}</code> ·
+      base <code>${escapeHtml(manifest.base.sha.slice(0, 12))}</code> (${escapeHtml(manifest.base.ref)}) →
+      head <code>${escapeHtml(manifest.head.sha.slice(0, 12))}</code> (${escapeHtml(manifest.head.ref)}) ·
+      ${manifest.rounds.length} round${manifest.rounds.length === 1 ? '' : 's'}${manifest.scenario.description ? ` · ${escapeHtml(manifest.scenario.description)}` : ''}
+    </p>
+    ${warnings}
+  </div>
+  <main>
+    ${errors}
+    <section>
+      <h2>Checks${manifest.rounds.length > 1 ? ' (last round)' : ''}</h2>
+      <table>
+        <thead><tr><th>Check</th><th>Type</th><th>Base</th><th>Head</th></tr></thead>
+        <tbody>
+      ${checksRows || '<tr><td colspan="4" class="muted">No checks ran</td></tr>'}
+        </tbody>
+      </table>
+    </section>
+    <section>
+      <h2>Rounds</h2>
+      <table>
+        <thead><tr><th>Round</th><th>Order</th><th>Base</th><th>Head</th><th>Verdict</th></tr></thead>
+        <tbody>
+      ${roundsRows}
+        </tbody>
+      </table>
+    </section>
+    <section>
+      <h2>Screenshots</h2>
+      ${shots || '<p class="muted">No screenshot pairs</p>'}
+    </section>
+    ${last ? `<section>
+      <h2>Recordings</h2>
+      <div class="videos">
+      ${video(last.base)}
+      ${video(last.head)}
+      </div>
+    </section>` : ''}
+  </main>
+</body>
+</html>`;
+}
+
+export function writeCompareViewer(runDir: string, manifest: CompareManifest): string {
+  const viewerPath = path.join(runDir, 'compare.html');
+  fs.writeFileSync(viewerPath, generateCompareViewer(manifest));
   return viewerPath;
 }

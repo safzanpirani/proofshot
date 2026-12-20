@@ -57,3 +57,16 @@ export async function waitForPort(
   }
   throw new Error(`Timed out waiting for port ${port} after ${timeoutMs}ms`);
 }
+
+/** Ask the OS for a port nothing listens on, then release it for the caller's server. */
+export async function findFreePort(): Promise<number> {
+  const server = net.createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const address = server.address();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  if (!address || typeof address === 'string') throw new Error('Could not allocate a free port');
+  return address.port;
+}
