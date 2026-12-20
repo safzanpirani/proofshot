@@ -55,4 +55,6 @@ The run directory (printed at the end, under the configured output directory) ho
 
 ## Isolation
 
-Each side gets its own checkout at the exact commit (an ovnfs checkout when `ovnfs` is installed, otherwise a detached git worktree in a temp directory), a free port, its own agent-browser session, and its own server process group, all removed at the end. The server inherits your environment and `HOME` so package-manager caches keep installs fast; ProofShot adds `PORT` and the scenario's `env`. Run only trusted revisions: app code can still reach the network.
+Each side gets its own checkout at the exact commit (an ovnfs checkout when `ovnfs` is installed, otherwise a detached git worktree in a temp directory), a free port, its own agent-browser session, and its own server process group, all removed at the end. The server inherits your environment and `HOME`; ProofShot adds `PORT` and the scenario's `env`. Run only trusted revisions: app code can still reach the network.
+
+Known limit: pnpm cannot hard-link from its global store into an ovnfs checkout, so a pnpm monorepo downloads every package again on each side, and that install time counts against `ready.timeoutSec`. A large monorepo can need 7 minutes or more per side, so raise `timeoutSec` well above that and use the repo's pinned Node and package-manager versions; npm and small projects are unaffected.
