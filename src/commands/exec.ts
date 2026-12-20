@@ -21,7 +21,7 @@ export interface SessionLogEntry {
   stderr?: string;
   resultingUrl?: string;
   screenshot?: { path: string; width: number; height: number };
-  assertion?: { type: string; expected?: string; passed: boolean; message: string };
+  assertion?: { type: string; name?: string; expected?: string; passed: boolean; message: string };
   element?: {
     label: string;
     bbox: { x: number; y: number; width: number; height: number };
@@ -222,12 +222,17 @@ function runAssertion(args: string[], session: SessionState): NonNullable<Sessio
     const messages = getConsoleOutputJson(session.sessionName).filter((item) => item.type === 'error');
     passed = (!errors.trim() || errors.trim() === 'No errors') && messages.length === 0;
     message = passed ? 'No console errors were captured' : 'Console errors were captured';
+  } else if (type === 'eval') {
+    if (!expected) return { type, passed: false, message: 'assert eval requires a JavaScript expression' };
+    const value = parseBrowserValue(abArgs(['eval', expected], { session: session.sessionName }));
+    passed = value === true;
+    message = `Expression returned ${JSON.stringify(value) ?? 'undefined'}`;
   } else {
     return {
       type,
       ...(expected ? { expected } : {}),
       passed: false,
-      message: `Unknown assertion ${JSON.stringify(type)}. Use visible, absent, url, or no-console-errors.`,
+      message: `Unknown assertion ${JSON.stringify(type)}. Use visible, absent, url, eval, or no-console-errors.`,
     };
   }
   return { type, expected: expected || undefined, passed, message };
@@ -313,34 +318,37 @@ function isRefTargetedAction(args: string[]): boolean {
   return (cmd === 'click' || cmd === 'fill' || cmd === 'type') && parseElementRef(args) !== null;
 }
 
+export interface ActionResult {
+  exitStatus: number;
+  success: boolean;
+  /** Text agent-browser printed, or the assertion message. */
+  output: string;
+  /** Redacted error text when the action itself failed. */
+  error?: string;
+  /** Redacted stdout/stderr from a failed agent-browser call. */
+  failedStdout?: string;
+  failedStderr?: string;
+  hint?: string | null;
+  assertion?: NonNullable<SessionLogEntry['assertion']>;
+}
+
 /**
- * proofshot exec <agent-browser-args...>
+ * Run one agent-browser command or ProofShot assertion inside a session and
+ * append its outcome to session-log.jsonl. Never prints and never touches
+ * process.exitCode, so `exec`, `run` and `compare` share one action path.
  *
- * 1. Read session state to get sessionDir and startedAt
- * 2. For screenshot commands, resolve paths into the session dir
- * 3. For ref-targeted actions, capture element bbox + label BEFORE execution
- * 4. Calculate timestamp relative to session start
- * 5. Pass through to agent-browser and return its output
- * 6. Append the outcome to session-log.jsonl
- * 7. If action was `set viewport`, update cached viewport in session state
+ * 1. Resolve screenshot paths into the session dir
+ * 2. For ref-targeted actions, capture element bbox + label BEFORE execution
+ * 3. Pass through to agent-browser (or evaluate the assertion locally)
+ * 4. If action was `set viewport`, verify it and update cached viewport state
+ * 5. Append the outcome to session-log.jsonl (and result.json for assertions)
  */
-export async function execCommand(args: string[]): Promise<void> {
+export function executeAction(
+  args: string[],
+  session: SessionState | null,
+  options: { checkName?: string } = {},
+): ActionResult {
   const action = formatLoggedAction(args);
-
-  // Load session state
-  const config = loadConfig();
-  setAgentBrowserDefaults({ configPath: config.browser.configPath });
-  const outputDir = path.resolve(config.output);
-  const session = loadSession(outputDir);
-
-  if (session && !session.recordingActive) {
-    console.error(
-      'Error: Session has no active recording. Video capture is required.\n' +
-        'Run "proofshot stop" to end this session, then start a new one.',
-    );
-    process.exit(1);
-  }
-
   const materialized = materializeCurlInput(args);
 
   // Resolve args (screenshot path rewriting)
@@ -359,19 +367,17 @@ export async function execCommand(args: string[]): Promise<void> {
   }
 
   const started = new Date();
-  let success = false;
-  let exitStatus = 0;
+  const result: ActionResult = { exitStatus: 0, success: false, output: '' };
   let capturedStderr = '';
   let assertion: NonNullable<SessionLogEntry['assertion']> | undefined;
 
-  // Pass through to agent-browser
   try {
-    let result: string;
     if (args[0] === 'assert' && session) {
       assertion = runAssertion(args, session);
-      result = assertion.message;
+      if (options.checkName) assertion = { ...assertion, name: options.checkName };
+      result.output = assertion.message;
     } else {
-      result = abArgs(resolvedArgs, { timeoutMs: 60000, session: session?.sessionName });
+      result.output = abArgs(resolvedArgs, { timeoutMs: 60000, session: session?.sessionName });
     }
     // Verification belongs to the action outcome, before logging or printing success.
     if (session && args[0] === 'set' && args[1] === 'viewport') {
@@ -387,36 +393,22 @@ export async function execCommand(args: string[]): Promise<void> {
         throw new Error(`Viewport remained ${actualViewport?.width ?? 'undefined'}x${actualViewport?.height ?? 'undefined'}; requested ${requestedWidth}x${requestedHeight}.`);
       }
     }
-    success = assertion ? assertion.passed : true;
-    if (assertion && !assertion.passed) {
-      exitStatus = 1;
-      process.exitCode = 1;
-    }
-    if (assertion && !assertion.passed) {
-      process.stderr.write(`Error: ${result}\n`);
-    } else if (result.trim()) {
-      process.stdout.write(result);
-      // Ensure trailing newline
-      if (!result.endsWith('\n')) {
-        process.stdout.write('\n');
-      }
-    }
+    result.success = assertion ? assertion.passed : true;
+    if (assertion && !assertion.passed) result.exitStatus = 1;
   } catch (error: any) {
-    // Print stderr and exit with the same code
     const processError = error?.cause ?? error;
     const stderr = processError?.stderr?.toString?.() || '';
     const storedError = stderr || ((args[0] === 'fill' || args[0] === 'type')
       ? 'Browser command failed'
       : error?.message || 'Unknown error');
     capturedStderr = redactStderr(redactEnteredValues(storedError, args));
-    exitStatus = processError?.status || 1;
+    result.exitStatus = processError?.status || 1;
+    result.success = false;
+    result.error = capturedStderr;
     const stdout = processError?.stdout?.toString?.() || '';
-    if (stdout) process.stdout.write(redactEnteredValues(stdout, args));
-    if (stderr) process.stderr.write(redactEnteredValues(stderr, args));
-    else process.stderr.write(`Error: ${capturedStderr}\n`);
-    const hint = describeSelectorSyntaxError(args, stderr);
-    if (hint) process.stderr.write(hint);
-    process.exitCode = exitStatus;
+    if (stdout) result.failedStdout = redactEnteredValues(stdout, args);
+    if (stderr) result.failedStderr = redactEnteredValues(stderr, args);
+    result.hint = describeSelectorSyntaxError(args, stderr);
   } finally {
     materialized.cleanup();
     if (session) {
@@ -427,8 +419,8 @@ export async function execCommand(args: string[]): Promise<void> {
         startedAt: started.toISOString(),
         finishedAt: finished.toISOString(),
         relativeTimeSec: parseFloat(((started.getTime() - new Date(session.startedAt).getTime()) / 1000).toFixed(1)),
-        exitStatus,
-        success,
+        exitStatus: result.exitStatus,
+        success: result.success,
         ...(capturedStderr ? { stderr: capturedStderr } : {}),
         ...(elementData ? { element: elementData } : {}),
         ...(assertion ? { assertion } : {}),
@@ -448,7 +440,42 @@ export async function execCommand(args: string[]): Promise<void> {
       }
     }
   }
+  if (assertion) result.assertion = assertion;
+  return result;
+}
 
+/**
+ * proofshot exec <agent-browser-args...>
+ *
+ * Finds the active session, runs the action through `executeAction`, prints
+ * agent-browser's output, and exits with the action's status.
+ */
+export async function execCommand(args: string[], options: { checkName?: string } = {}): Promise<void> {
+  const config = loadConfig();
+  setAgentBrowserDefaults({ configPath: config.browser.configPath });
+  const session = loadSession(path.resolve(config.output));
+
+  if (session && !session.recordingActive) {
+    console.error(
+      'Error: Session has no active recording. Video capture is required.\n' +
+        'Run "proofshot stop" to end this session, then start a new one.',
+    );
+    process.exit(1);
+  }
+
+  const result = executeAction(args, session, options);
+  if (result.assertion && !result.assertion.passed) {
+    process.stderr.write(`Error: ${result.output}\n`);
+  } else if (result.error !== undefined) {
+    if (result.failedStdout) process.stdout.write(result.failedStdout);
+    if (result.failedStderr) process.stderr.write(result.failedStderr);
+    else process.stderr.write(`Error: ${result.error}\n`);
+    if (result.hint) process.stderr.write(result.hint);
+  } else if (result.output.trim()) {
+    process.stdout.write(result.output);
+    if (!result.output.endsWith('\n')) process.stdout.write('\n');
+  }
+  if (result.exitStatus) process.exitCode = result.exitStatus;
 }
 
 /** Read the live viewport once; null when the browser cannot answer. */

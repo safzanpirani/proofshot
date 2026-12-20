@@ -3,11 +3,19 @@ import * as fs from 'fs';
 import pixelmatch from 'pixelmatch';
 import { PNG } from 'pngjs';
 
+const RECORDING_SETTLE_MS = 1500;
+
 /**
  * Start video recording to the given file path.
+ *
+ * agent-browser 0.36 loses a recording when the page navigates right after
+ * `record start`: `record stop` then fails with "No recording in progress" or
+ * an ffmpeg error (3 of 3 runs with no gap, 0 of 3 with a 1.5 s gap). Scripted
+ * runs act within milliseconds, so wait for the screencast to settle.
  */
 export function startRecording(outputPath: string, sessionName?: string): void {
   abArgs(['record', 'start', outputPath], { timeoutMs: 10000, session: sessionName });
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RECORDING_SETTLE_MS);
 }
 
 /**

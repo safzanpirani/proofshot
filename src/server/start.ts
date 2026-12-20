@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { Transform } from 'stream';
-import { isPortOpen, waitForPort } from '../utils/port.js';
+import { isPortOpen } from '../utils/port.js';
 import {
   findPidsListeningOnPort,
   getProcessIdentity,
@@ -89,6 +89,59 @@ function createTimestampTransform(): Transform {
   });
 }
 
+export interface ReadyCheck {
+  /** Wait until GET http://localhost:PORT<path> answers below 400. */
+  path?: string;
+  /** Wait until a server log line matches this regular expression. */
+  log?: string;
+  timeoutMs?: number;
+  /** Polled while waiting; true abandons the wait (an interrupted compare). */
+  shouldStop?: () => boolean;
+}
+
+/**
+ * Wait for the server the pump runs: an HTTP path, a log line, or (default)
+ * an open port. Fails at once when the server process exits first.
+ */
+export async function waitForServerReady(input: {
+  port: number;
+  timeoutMs: number;
+  logPath: string;
+  ready?: ReadyCheck;
+  exited: () => number | null | undefined;
+}): Promise<void> {
+  const deadline = Date.now() + input.timeoutMs;
+  const pattern = input.ready?.log ? new RegExp(input.ready.log, 'm') : null;
+  let last = 'nothing listening yet';
+  while (Date.now() < deadline) {
+    const exitCode = input.exited();
+    if (exitCode !== undefined) throw new Error(`Server exited (code ${exitCode ?? 'unknown'}) before it was ready`);
+    if (input.ready?.shouldStop?.()) throw new Error('Interrupted while waiting for the server');
+    if (pattern) {
+      let log = '';
+      try { log = fs.readFileSync(input.logPath, 'utf-8').replace(/^\d+\t/gm, ''); } catch { /* not written yet */ }
+      if (pattern.test(log)) return;
+      last = `no log line matched /${input.ready!.log}/`;
+    } else if (input.ready?.path) {
+      try {
+        const response = await fetch(`http://localhost:${input.port}${input.ready.path}`, {
+          redirect: 'manual',
+          signal: AbortSignal.timeout(2000),
+        });
+        await response.body?.cancel();
+        if (response.status < 400) return;
+        last = `GET ${input.ready.path} answered HTTP ${response.status}`;
+      } catch (error) {
+        last = `GET ${input.ready.path}: ${error instanceof Error ? error.message : error}`;
+      }
+    } else if (await isPortOpen(input.port)) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error(`Timed out after ${Math.round(input.timeoutMs / 1000)}s waiting for the server (${last})`);
+}
+
 /**
  * Start a dev server command and wait for it to be ready.
  * Only called when the agent provides a --run command.
@@ -99,7 +152,13 @@ export async function ensureDevServer(
   port: number,
   startupTimeout: number,
   logPath: string,
-  options: { takePort?: boolean; ownershipToken: string },
+  options: {
+    takePort?: boolean;
+    ownershipToken: string;
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    ready?: ReadyCheck;
+  },
 ): Promise<ServerStartResult> {
   if (await isPortOpen(port)) {
     const owners = findPidsListeningOnPort(port).map((pid) => getProcessIdentity(pid)).filter(Boolean);
@@ -137,15 +196,18 @@ export async function ensureDevServer(
     );
   }
   const proc = spawn(process.execPath, [pumpScript, `--proofshot-owner=${options.ownershipToken}`, logPath, command], {
-    cwd: process.cwd(),
+    cwd: options.cwd ?? process.cwd(),
+    env: options.env ?? process.env,
     stdio: 'ignore',
     detached: true,
   });
+  let exitCode: number | null | undefined;
+  proc.once('exit', (code) => { exitCode = code; });
 
   proc.unref();
 
   try {
-    await waitForPort(port, startupTimeout);
+    await waitForServerReady({ port, timeoutMs: startupTimeout, logPath, ready: options.ready, exited: () => exitCode });
   } catch (error) {
     // Clean up the spawned process if it failed to start on the expected port
     try {

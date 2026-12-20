@@ -1,4 +1,4 @@
-import { Command, InvalidArgumentError } from 'commander';
+import { Command, InvalidArgumentError, Option } from 'commander';
 import { installCommand } from './commands/install.js';
 import { startCommand } from './commands/start.js';
 import { stopCommand } from './commands/stop.js';
@@ -8,6 +8,7 @@ import { prCommand } from './commands/pr.js';
 import { execCommand } from './commands/exec.js';
 import { doctorCommand } from './commands/doctor.js';
 import { runCommand } from './commands/run.js';
+import { compareCommand, type CompareOptions } from './commands/compare.js';
 import { PROOFSHOT_VERSION } from './version.js';
 
 export function parsePort(value: string): number {
@@ -19,6 +20,11 @@ export function parsePort(value: string): number {
     throw new InvalidArgumentError('Port must be an integer from 1 to 65535.');
   }
   return port;
+}
+
+function parsePositiveInteger(value: string): number {
+  if (!/^\d+$/.test(value) || Number(value) < 1) throw new InvalidArgumentError('Must be a positive integer.');
+  return Number(value);
 }
 
 export function createCLI(): Command {
@@ -48,7 +54,7 @@ export function createCLI(): Command {
     .option('--headed', 'Show browser window for debugging')
     .option('--output <dir>', 'Custom output directory')
     .option('--url <url>', 'Open this URL instead of the root')
-    .option('--force', 'Override a stale session without running stop first')
+    .addOption(new Option('--force', 'Deprecated: a stale session is now cleared automatically').hideHelp())
     .option('--take-port', 'Stop the current port owner before starting --run')
     .action(async (options) => {
       await startCommand(options);
@@ -59,8 +65,9 @@ export function createCLI(): Command {
     .description('Stop session: stop recording, collect errors, bundle proof artifacts')
     .option('--no-close', 'Don\'t close the browser (keep it open for further use)')
     .option('--allow-incomplete', 'Return success when evidence collection is unavailable')
-    .action(async (options) => {
-      await stopCommand(options);
+    .action(async (options: { close?: boolean; allowIncomplete?: boolean }) => {
+      // Commander stores --no-close as close === false.
+      await stopCommand({ noClose: options.close === false, allowIncomplete: options.allowIncomplete });
     });
 
   program
@@ -106,7 +113,7 @@ export function createCLI(): Command {
       'Git branch used by the repo-contents upload provider',
       'proofshot-artifacts',
     )
-    .option('--session <path>', 'Upload one exact session directory')
+    .option('--session <path>', 'Upload one exact session directory, or a compare run directory (posts its before/after proof)')
     .option('--sha <revision>', 'Require sessions for this revision', 'HEAD')
     .option('--all-sessions', 'Upload all matching sessions instead of the newest')
     .option('--allow-stale', 'Allow a session from another revision')
@@ -121,6 +128,22 @@ export function createCLI(): Command {
     .argument('<scenario>', 'Path to a scenario JSON file')
     .action(async (scenario) => {
       await runCommand(scenario);
+    });
+
+  program
+    .command('compare')
+    .description('Prove a fix: replay one scenario on isolated checkouts of two commits')
+    .argument('<scenario>', 'Scenario JSON with "start" (serves on $PORT) and named checks')
+    .option('--base <rev>', 'Base revision (default: merge-base of HEAD and the remote default branch)')
+    .option('--head <rev>', 'Head revision (default: HEAD)')
+    .option('--expect <check>', 'Check that must fail on base and pass on head (default: scenario "expected")')
+    .option('--repeat <n>', 'Run base and head N times, alternating which goes first', parsePositiveInteger, 1)
+    .option('--output <dir>', 'Evidence directory (default: <output>/compare/<timestamp>)')
+    .option('--headed', 'Show the browser windows')
+    .option('--json', 'Print the manifest as JSON on stdout')
+    .addHelpText('after', '\nExit codes: 0 proven, 1 not proven, 2 infrastructure failure, 3 invalid input or scenario, 4 stale, 5 inconsistent repeats.')
+    .action(async (scenario: string, options: CompareOptions) => {
+      process.exitCode = await compareCommand(scenario, options);
     });
 
   program
@@ -153,10 +176,11 @@ export function createCLI(): Command {
   program
     .command('assert')
     .description('Record a required browser assertion')
-    .argument('<type>', 'visible, absent, url, or no-console-errors')
-    .argument('[value...]', 'Expected text or URL fragment')
-    .action(async (type: string, value: string[] = []) => {
-      await execCommand(['assert', type, ...value]);
+    .argument('<type>', 'visible, absent, url, eval, or no-console-errors')
+    .argument('[value...]', 'Expected text, URL fragment, or JavaScript expression that returns true')
+    .option('--name <check>', 'Name the check so scenarios and compare can refer to it')
+    .action(async (type: string, value: string[] = [], options: { name?: string }) => {
+      await execCommand(['assert', type, ...value], { checkName: options.name });
     });
 
   return program;

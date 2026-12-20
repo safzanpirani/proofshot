@@ -3,6 +3,7 @@ import * as path from 'path';
 import { execFileSync } from 'child_process';
 import chalk from 'chalk';
 import { loadConfig } from '../utils/config.js';
+import { consoleReporter, type Reporter } from '../utils/reporter.js';
 import { setAgentBrowserDefaults } from '../utils/exec.js';
 import { closeBrowser, getConsoleErrors, getConsoleOutput, getConsoleOutputJson } from '../browser/session.js';
 import { stopRecording } from '../browser/capture.js';
@@ -56,6 +57,23 @@ export interface StopOptions {
   allowIncomplete?: boolean;
   failOnConsoleErrors?: boolean;
   failOnServerErrors?: boolean;
+  /** Directory holding .session.json. Defaults to config.output. */
+  stateRoot?: string;
+  /** Project directory named in SUMMARY.md. Defaults to process.cwd(). */
+  cwd?: string;
+  reporter?: Reporter;
+}
+
+export interface StopSummary {
+  sessionDir: string;
+  /** An assertion failed, evidence is incomplete, or a fail-on error count is nonzero. */
+  failed: boolean;
+  incompleteReasons: string[];
+  consoleErrorCount: number;
+  serverErrorCount: number;
+  screenshots: string[];
+  videoAvailable: boolean;
+  viewerPath: string | null;
 }
 
 export function getActionLogIssues(log: SessionLogReadResult): {
@@ -82,20 +100,27 @@ export function buildManifest(sessionDir: string, screenshots: string[]): Record
   };
 }
 
-export async function stopCommand(options: StopOptions): Promise<void> {
-  const config = loadConfig();
+/**
+ * Finalize the active session: collect console and server evidence, finish
+ * the video, write SUMMARY.md, result.json and the viewer, release the server.
+ * Returns null when no session is active.
+ */
+export async function stopCommand(options: StopOptions): Promise<StopSummary | null> {
+  const out = options.reporter ?? consoleReporter;
+  const config = loadConfig(options.cwd);
   setAgentBrowserDefaults({ configPath: config.browser.configPath });
-  const outputDir = path.resolve(config.output);
+  const outputDir = path.resolve(options.stateRoot ?? config.output);
 
   // Load session state
   const session = loadSession(outputDir);
   if (!session) {
-    console.error(
+    out.error(
       chalk.red('✗') +
         ' No active session found.\n' +
         chalk.dim('Run "proofshot start" first.'),
     );
-    process.exit(1);
+    process.exitCode = 1;
+    return null;
   }
 
   const startTime = new Date(session.startedAt).getTime();
@@ -103,7 +128,7 @@ export async function stopCommand(options: StopOptions): Promise<void> {
   const durationSec = Math.round(durationMs / 1000);
 
   // Step 1: Collect console errors and output
-  console.log(chalk.dim('Collecting errors...'));
+  out.log(chalk.dim('Collecting errors...'));
   let consoleErrors = '';
   let consoleOutput = '';
   let consoleEntries: TimestampedLogEntry[] = [];
@@ -132,7 +157,7 @@ export async function stopCommand(options: StopOptions): Promise<void> {
   }
 
   // Step 2: Stop recording
-  console.log(chalk.dim('Stopping recording...'));
+  out.log(chalk.dim('Stopping recording...'));
   const recordingWasActive = session.recordingActive;
   try {
     stopRecording(session.sessionName);
@@ -143,7 +168,7 @@ export async function stopCommand(options: StopOptions): Promise<void> {
 
   // Step 3: Close browser (unless --no-close)
   if (!options.noClose) {
-    console.log(chalk.dim('Closing browser...'));
+    out.log(chalk.dim('Closing browser...'));
     closeBrowser(session.sessionName);
   }
 
@@ -183,7 +208,7 @@ export async function stopCommand(options: StopOptions): Promise<void> {
   } else {
     incompleteReasons.push(videoStatus.reason);
     if (recordingWasActive) {
-      console.log(
+      out.log(
         chalk.yellow('⚠') +
           ' Recording was active but no valid video file was produced.\n' +
           chalk.dim('  The screencast may have been interrupted. Screenshots and logs are still saved.'),
@@ -244,6 +269,7 @@ export async function stopCommand(options: StopOptions): Promise<void> {
     tokenUsage,
     durationSec: reportDurationSec,
     outputDir: sessionDir,
+    projectName: path.basename(options.cwd ?? process.cwd()),
     consoleStatus,
     serverStatus,
     videoStatus: videoStatus.available ? 'captured' : 'unavailable',
@@ -295,7 +321,7 @@ export async function stopCommand(options: StopOptions): Promise<void> {
   if (session.serverProcess) {
     try {
       await terminateOwnedProcessTree(session.serverProcess);
-      console.log(chalk.dim('Dev server stopped'));
+      out.log(chalk.dim('Dev server stopped'));
     } catch (error) {
       serverCleanupSafe = false;
       incompleteReasons.push(`Dev server cleanup refused: ${error instanceof Error ? error.message : error}`);
@@ -323,63 +349,73 @@ export async function stopCommand(options: StopOptions): Promise<void> {
   });
 
   // Step 9: Print results
-  console.log('');
+  out.log('');
   const failed = incompleteReasons.length > 0 || assertionFailures > 0 ||
     Boolean(options.failOnConsoleErrors && consoleErrorCount > 0) ||
     Boolean(options.failOnServerErrors && serverErrorCount > 0);
-  console.log((failed ? chalk.red.bold('✗ ProofShot verification incomplete') : chalk.green.bold('✅ ProofShot verification complete')));
-  console.log('');
+  out.log((failed ? chalk.red.bold('✗ ProofShot verification incomplete') : chalk.green.bold('✅ ProofShot verification complete')));
+  out.log('');
 
   if (videoStatus.available) {
-    console.log(`📹 Video:         ${chalk.dim(session.videoPath)} (${reportDurationSec}s)`);
+    out.log(`📹 Video:         ${chalk.dim(session.videoPath)} (${reportDurationSec}s)`);
   }
-  console.log(`📸 Screenshots:   ${screenshots.length} captured`);
-  console.log(`📝 Summary:       ${chalk.dim(summaryPath)}`);
+  out.log(`📸 Screenshots:   ${screenshots.length} captured`);
+  out.log(`📝 Summary:       ${chalk.dim(summaryPath)}`);
   if (viewerPath) {
-    console.log(`🎬 Viewer:        ${chalk.dim(viewerPath)}`);
+    out.log(`🎬 Viewer:        ${chalk.dim(viewerPath)}`);
   } else {
-    console.log(chalk.dim('Tip: Use "proofshot exec" instead of "agent-browser" to get an interactive timeline viewer.'));
+    out.log(chalk.dim('Tip: Use "proofshot exec" instead of "agent-browser" to get an interactive timeline viewer.'));
   }
-  console.log('');
-  console.log(
+  out.log('');
+  out.log(
     `Console errors:   ${consoleErrorCount === 0 ? chalk.green('0') : chalk.red(String(consoleErrorCount))}`,
   );
-  console.log(
+  out.log(
     `Server errors:    ${serverErrorCount === 0 ? chalk.green('0') : chalk.red(String(serverErrorCount))}`,
   );
-  console.log(`Duration:         ${reportDurationSec} seconds`);
-  console.log(`Evidence:         ${failed ? chalk.red('incomplete') : chalk.green('complete')}`);
-  console.log('');
-  console.log(`Proof artifacts saved to ${chalk.dim(sessionDir)}`);
+  out.log(`Duration:         ${reportDurationSec} seconds`);
+  out.log(`Evidence:         ${failed ? chalk.red('incomplete') : chalk.green('complete')}`);
+  out.log('');
+  out.log(`Proof artifacts saved to ${chalk.dim(sessionDir)}`);
 
   // If errors were found, print them for immediate feedback
   if (consoleErrorCount > 0) {
-    console.log('');
-    console.log(chalk.red.bold('Console Errors:'));
+    out.log('');
+    out.log(chalk.red.bold('Console Errors:'));
     for (const line of consoleErrorLines.slice(0, 10)) {
-      console.log(chalk.red(`  ${line}`));
+      out.log(chalk.red(`  ${line}`));
     }
     if (consoleErrorLines.length > 10) {
-      console.log(chalk.dim(`  ... and ${consoleErrorLines.length - 10} more (see SUMMARY.md)`));
+      out.log(chalk.dim(`  ... and ${consoleErrorLines.length - 10} more (see SUMMARY.md)`));
     }
   }
 
   if (serverErrorCount > 0) {
-    console.log('');
-    console.log(chalk.red.bold('Server Errors:'));
+    out.log('');
+    out.log(chalk.red.bold('Server Errors:'));
     for (const line of serverErrorLines.slice(0, 10)) {
-      console.log(chalk.red(`  ${line}`));
+      out.log(chalk.red(`  ${line}`));
     }
     if (serverErrorLines.length > 10) {
-      console.log(chalk.dim(`  ... and ${serverErrorLines.length - 10} more (see SUMMARY.md)`));
+      out.log(chalk.dim(`  ... and ${serverErrorLines.length - 10} more (see SUMMARY.md)`));
     }
   }
   if (incompleteReasons.length > 0) {
-    console.log('');
-    console.log(chalk.red.bold('Unavailable evidence:'));
-    for (const reason of incompleteReasons) console.log(chalk.red(`  ${reason}`));
+    out.log('');
+    out.log(chalk.red.bold('Unavailable evidence:'));
+    for (const reason of incompleteReasons) out.log(chalk.red(`  ${reason}`));
   }
   if (failed && !options.allowIncomplete) process.exitCode = 1;
+  return {
+    sessionDir,
+    failed,
+    incompleteReasons,
+    consoleErrorCount,
+    serverErrorCount,
+    screenshots,
+    videoAvailable: videoStatus.available,
+    viewerPath,
+  };
 }
 
 interface SummaryData {
@@ -395,6 +431,7 @@ interface SummaryData {
   tokenUsage?: TokenUsage | null;
   durationSec: number;
   outputDir: string;
+  projectName: string;
   consoleStatus: 'captured' | 'unavailable' | 'browser-disconnected';
   serverStatus: 'captured' | 'unavailable-without-run' | 'unavailable';
   videoStatus: 'captured' | 'unavailable';
@@ -424,7 +461,7 @@ function markdownLocalLink(filename: string): string {
 
 function generateProofSummary(data: SummaryData): string {
   const date = new Date().toISOString().replace('T', ' ').slice(0, 19);
-  const projectName = path.basename(process.cwd());
+  const projectName = data.projectName;
 
   let md = `# ProofShot Verification Report
 

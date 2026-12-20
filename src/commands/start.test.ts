@@ -30,6 +30,8 @@ const mocks = vi.hoisted(() => ({
   processIdentityMatches: vi.fn(),
   terminateOwnedProcessTree: vi.fn(),
   execSync: vi.fn(),
+  isPortOpen: vi.fn(),
+  resolveSessionBrowser: vi.fn(),
 }));
 
 vi.mock('../utils/config.js', () => ({
@@ -38,6 +40,14 @@ vi.mock('../utils/config.js', () => ({
 
 vi.mock('../server/start.js', () => ({
   ensureDevServer: mocks.ensureDevServer,
+}));
+
+vi.mock('../utils/port.js', () => ({
+  isPortOpen: mocks.isPortOpen,
+}));
+
+vi.mock('../browser/executable.js', () => ({
+  resolveSessionBrowser: mocks.resolveSessionBrowser,
 }));
 
 vi.mock('../browser/session.js', () => ({
@@ -108,6 +118,8 @@ describe('startCommand', () => {
       },
     });
     mocks.hasActiveSession.mockReturnValue(false);
+    mocks.isPortOpen.mockResolvedValue(true);
+    mocks.resolveSessionBrowser.mockReturnValue({ path: null, source: 'agent-browser', pass: null, detail: '' });
     mocks.acquireSessionStartLock.mockReturnValue({ path: '/tmp/proofshot-start.lock', token: 'lock-token' });
     mocks.terminateOwnedProcessTree.mockResolvedValue(undefined);
     mocks.generateTimestamp.mockReturnValue('2026-04-08_07-28-00');
@@ -132,10 +144,11 @@ describe('startCommand', () => {
       throw new Error('Recording session could not be initialized');
     });
 
-    const commandPromise = startCommand({}).catch((error) => error);
+    const commandPromise = startCommand({});
     await vi.runAllTimersAsync();
 
-    await expect(commandPromise).resolves.toMatchObject({ message: 'process.exit:1' });
+    await expect(commandPromise).resolves.toBe(false);
+    expect(process.exitCode).toBe(1);
     expect(mocks.startRecording).toHaveBeenCalledTimes(3);
     expect(mocks.closeBrowser).toHaveBeenCalledTimes(1);
     expect(mocks.saveSession).not.toHaveBeenCalled();
@@ -146,11 +159,12 @@ describe('startCommand', () => {
       throw new Error('Recording already active');
     });
 
-    const commandPromise = startCommand({}).catch((error) => error);
+    const commandPromise = startCommand({});
     await vi.runAllTimersAsync();
 
-    await expect(commandPromise).resolves.toMatchObject({ message: 'process.exit:1' });
+    await expect(commandPromise).resolves.toBe(false);
     expect(mocks.startRecording).toHaveBeenCalledTimes(3);
+    expect(mocks.stopRecording).not.toHaveBeenCalled();
     expect(mocks.closeBrowser).toHaveBeenCalledTimes(1);
   });
 
@@ -159,12 +173,38 @@ describe('startCommand', () => {
       throw new Error('Chrome exited early without writing DevToolsActivePort');
     });
 
-    const commandPromise = startCommand({}).catch((error) => error);
-
-    await expect(commandPromise).resolves.toMatchObject({ message: 'process.exit:1' });
+    await expect(startCommand({})).resolves.toBe(false);
+    expect(process.exitCode).toBe(1);
     expect(mocks.closeBrowser).toHaveBeenCalledTimes(1);
     expect(mocks.startRecording).not.toHaveBeenCalled();
     expect(mocks.saveSession).not.toHaveBeenCalled();
+  });
+
+  it('passes an installed system browser when agent-browser has none', async () => {
+    const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+    mocks.resolveSessionBrowser.mockReturnValue({ path: chrome, source: 'system', pass: chrome, detail: 'agent-browser has no browser' });
+
+    await expect(startCommand({})).resolves.toBe(true);
+
+    expect(mocks.openBrowser).toHaveBeenCalledWith(
+      'http://localhost:3000',
+      { width: 1280, height: 720 },
+      true,
+      'proofshot-2026-04-08_07-28-00',
+      expect.objectContaining({ executablePath: chrome }),
+    );
+  });
+
+  it('fails before opening a browser when no --run is given and nothing listens', async () => {
+    mocks.isPortOpen.mockResolvedValue(false);
+
+    await expect(startCommand({ port: 4173 })).resolves.toBe(false);
+
+    expect(process.exitCode).toBe(1);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('Nothing is listening on :4173. Pass --run'));
+    expect(mocks.writeMetadata).not.toHaveBeenCalled();
+    expect(mocks.openBrowser).not.toHaveBeenCalled();
+    expect(mocks.releaseSessionStartLock).toHaveBeenCalled();
   });
 
   it('preserves server diagnostics while releasing state after startup fails', async () => {
@@ -176,7 +216,7 @@ describe('startCommand', () => {
       throw new Error('Timed out waiting for port');
     });
     try {
-      await expect(startCommand({ output, run: 'pnpm dev' })).rejects.toThrow('process.exit:1');
+      await expect(startCommand({ output, run: 'pnpm dev' })).resolves.toBe(false);
       expect(fs.readFileSync(path.join(sessionDir, 'server.log'), 'utf-8')).toContain('ERR_PNPM_UNSAFE_MODULES_DIR');
       expect(mocks.clearSession).toHaveBeenCalledWith(output);
       expect(mocks.releaseSessionStartLock).toHaveBeenCalled();
@@ -206,22 +246,53 @@ describe('startCommand', () => {
     );
   });
 
+  const liveSession = {
+    startedAt: '2026-04-08T07:00:00.000Z',
+    outputDir: '/tmp/proofshot-custom-output',
+    sessionDir: '/tmp/proofshot-custom-output/old',
+    sessionName: 'proofshot-old',
+    serverProcess: null,
+  };
+
   it.each([
     ['default', (root: string, defaultRoot: string) => root === defaultRoot],
     ['custom', (root: string, _defaultRoot: string, customRoot: string) => root === customRoot],
-  ])('rejects a duplicate session in the %s output directory before startup', async (_label, isActive) => {
+  ])('rejects a live duplicate session in the %s output directory before startup', async (_label, isActive) => {
     const defaultRoot = path.resolve('./proofshot-artifacts');
     const customRoot = '/tmp/proofshot-custom-output';
     mocks.hasActiveSession.mockImplementation((root: string) => isActive(root, defaultRoot, customRoot));
+    mocks.loadSession.mockReturnValue(liveSession);
+    mocks.abArgs.mockImplementation((args: string[]) => args[0] === 'session'
+      ? JSON.stringify({ success: true, data: { sessions: ['proofshot-old'] } })
+      : '');
 
     await expect(startCommand({ output: customRoot })).resolves.toBe(false);
 
     expect(process.exitCode).toBe(1);
     expect(mocks.hasActiveSession).toHaveBeenCalledWith(defaultRoot);
     expect(mocks.hasActiveSession).toHaveBeenCalledWith(customRoot);
+    expect(mocks.clearSession).not.toHaveBeenCalled();
     expect(mocks.ensureOutputDir).not.toHaveBeenCalled();
     expect(mocks.openBrowser).not.toHaveBeenCalled();
     expect(mocks.releaseSessionStartLock).toHaveBeenCalled();
+  });
+
+  it('clears a session whose browser and server are gone without --force', async () => {
+    const defaultRoot = path.resolve('./proofshot-artifacts');
+    mocks.hasActiveSession.mockImplementation((root: string) => root === defaultRoot);
+    mocks.loadSession.mockReturnValue(liveSession);
+    // A browser command for a dead session would launch a new browser, so liveness
+    // must come from the session list, never from a probe like `get url`.
+    mocks.abArgs.mockImplementation((args: string[]) => args[0] === 'session'
+      ? JSON.stringify({ success: true, data: { sessions: ['someone-else'] } })
+      : '');
+    mocks.ab.mockImplementation(() => { throw new Error('a browser probe would relaunch the stale session'); });
+
+    await expect(startCommand({})).resolves.toBe(true);
+
+    expect(mocks.clearSession).toHaveBeenCalledWith(defaultRoot);
+    expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Cleared a stale session'));
+    expect(mocks.saveSession).toHaveBeenCalled();
   });
 
   it.each(['session state', 'session pointer'])('rolls back every acquired resource when writing %s fails', async (failure) => {
@@ -235,12 +306,11 @@ describe('startCommand', () => {
     if (failure === 'session state') mocks.saveSession.mockImplementation(() => { throw new Error('state write failed'); });
     else mocks.writeSessionPointer.mockImplementation(() => { throw new Error('pointer write failed'); });
 
-    const commandPromise = startCommand({
+    await expect(startCommand({
       output: '/tmp/proofshot-custom-output',
       run: 'pnpm dev',
-    }).catch((error) => error);
+    })).resolves.toBe(false);
 
-    await expect(commandPromise).resolves.toMatchObject({ message: 'process.exit:1' });
     expect(mocks.stopRecording).toHaveBeenCalledWith('proofshot-2026-04-08_07-28-00');
     expect(mocks.closeBrowser).toHaveBeenCalledWith('proofshot-2026-04-08_07-28-00');
     expect(mocks.terminateOwnedProcessTree).toHaveBeenCalledWith(serverProcess);

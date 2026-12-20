@@ -3,12 +3,14 @@ import * as fs from 'fs';
 import { createHash, randomUUID } from 'crypto';
 import chalk from 'chalk';
 import { execSync } from 'child_process';
-import { loadConfig } from '../utils/config.js';
+import { loadConfig, type ProofShotConfig } from '../utils/config.js';
 import { ab, abArgs, setAgentBrowserDefaults } from '../utils/exec.js';
-import { ensureDevServer } from '../server/start.js';
+import { ensureDevServer, type ReadyCheck } from '../server/start.js';
 import { closeBrowser, openBrowser } from '../browser/session.js';
+import { resolveSessionBrowser } from '../browser/executable.js';
 import { startRecording, stopRecording } from '../browser/capture.js';
 import { ensureOutputDir, generateTimestamp, generateSessionDirName } from '../artifacts/bundle.js';
+import { isPortOpen } from '../utils/port.js';
 import {
   saveSession,
   hasActiveSession,
@@ -17,24 +19,45 @@ import {
   generateAgentBrowserSessionName,
   releaseSessionStartLock,
   type SessionStartLock,
+  type SessionState,
   writeSessionPointer,
   loadSession,
 } from '../session/state.js';
 import { writeMetadata } from '../session/metadata.js';
 import { getProcessIdentity, processIdentityMatches, terminateOwnedProcessTree } from '../utils/process.js';
 import { PROOFSHOT_COMMIT } from '../version.js';
+import { consoleReporter, type Reporter } from '../utils/reporter.js';
 
-interface StartOptions {
+export interface StartOptions {
   description?: string;
   port?: number;
   run?: string;
   headed?: boolean;
   output?: string;
   url?: string;
+  /** Accepted for old scripts. Stale sessions are now cleared automatically. */
   force?: boolean;
   takePort?: boolean;
   scenarioManifest?: string;
+  /** Directory for git provenance and the server command. Defaults to process.cwd(). */
+  cwd?: string;
+  /** Use this configuration instead of loading proofshot.config.json from cwd. */
+  config?: ProofShotConfig;
+  /** Directory holding .session.json and the start lock. Defaults to config.output. */
+  stateRoot?: string;
+  /** Exact session directory; must sit inside the output directory. */
+  sessionDir?: string;
+  /** Environment for the server command. Defaults to process.env. */
+  env?: NodeJS.ProcessEnv;
+  ready?: ReadyCheck;
+  reporter?: Reporter;
 }
+
+export type StartStage = 'state' | 'server' | 'browser' | 'recording';
+
+export type StartOutcome =
+  | { ok: true; session: SessionState }
+  | { ok: false; stage: StartStage; reason: string; sessionDir?: string };
 
 export function parseChangedFiles(status: string): string[] {
   const output = status.trimEnd();
@@ -63,9 +86,68 @@ export function portFromUrl(url: string): number | undefined {
   return parsed.protocol === 'https:' ? 443 : 80;
 }
 
-export async function startCommand(options: StartOptions): Promise<boolean> {
-  const config = loadConfig();
-  const defaultOutputDir = path.resolve(config.output);
+interface GitProvenance {
+  branch: string;
+  commitSha: string;
+  dirty: boolean;
+  changedFiles: string[];
+  diffHash: string | null;
+}
+
+function readGitProvenance(cwd: string): GitProvenance {
+  const git = { encoding: 'utf-8' as const, stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'], cwd };
+  const provenance: GitProvenance = { branch: '', commitSha: '', dirty: false, changedFiles: [], diffHash: null };
+  try {
+    provenance.branch = execSync('git branch --show-current', git).trim();
+  } catch { /* Non-fatal outside a git repo. */ }
+  try {
+    const status = execSync('git status --porcelain', git).trimEnd();
+    provenance.dirty = Boolean(status);
+    provenance.changedFiles = parseChangedFiles(status);
+    if (provenance.dirty) {
+      const diff = execSync('git diff HEAD --binary', { ...git, encoding: 'buffer', maxBuffer: 50 * 1024 * 1024 });
+      const untrackedOutput = execSync('git ls-files --others --exclude-standard -z', {
+        ...git,
+        encoding: 'buffer',
+        maxBuffer: 50 * 1024 * 1024,
+      });
+      const untrackedFiles = untrackedOutput.toString('utf-8').split('\0').filter(Boolean).sort();
+      provenance.diffHash = hashWorkingTreeDiff(diff, untrackedFiles, cwd);
+    }
+  } catch { /* git provenance remains unavailable */ }
+  try {
+    provenance.commitSha = execSync('git rev-parse HEAD', git).trim();
+  } catch { /* Non-fatal outside a git repo. */ }
+  return provenance;
+}
+
+/**
+ * True when a saved session still owns a live browser or server. Any browser
+ * command would launch a fresh browser for a dead session, so ask agent-browser
+ * which sessions are running instead; when it cannot say, assume alive.
+ */
+function sessionResourcesAlive(session: SessionState): boolean {
+  try {
+    const listed = JSON.parse(abArgs(['session', 'list', '--json'], { timeoutMs: 5000 })) as { data?: { sessions?: unknown } };
+    const sessions = listed.data?.sessions;
+    if (!Array.isArray(sessions) || sessions.includes(session.sessionName)) return true;
+  } catch {
+    return true;
+  }
+  return session.serverProcess
+    ? processIdentityMatches(getProcessIdentity(session.serverProcess.pid), session.serverProcess)
+    : false;
+}
+
+/**
+ * Start a session: optional dev server, browser, recording, saved state.
+ * Returns a failure instead of exiting so `run` and `compare` can recover.
+ */
+export async function startSession(options: StartOptions): Promise<StartOutcome> {
+  const out = options.reporter ?? consoleReporter;
+  const cwd = options.cwd ?? process.cwd();
+  const config = options.config ? structuredClone(options.config) : loadConfig(cwd);
+  const defaultOutputDir = path.resolve(options.stateRoot ?? config.output);
   setAgentBrowserDefaults({ configPath: config.browser.configPath });
   if (options.port) config.devServer.port = options.port;
   else if (options.url) {
@@ -75,6 +157,7 @@ export async function startCommand(options: StartOptions): Promise<boolean> {
     if (inferred !== undefined) config.devServer.port = inferred;
   }
   if (options.output) config.output = options.output;
+  else config.output = defaultOutputDir;
   if (options.headed !== undefined) config.headless = !options.headed;
 
   const outputDir = path.resolve(config.output);
@@ -84,9 +167,9 @@ export async function startCommand(options: StartOptions): Promise<boolean> {
   try {
     startLock = acquireSessionStartLock(defaultOutputDir);
   } catch (error) {
-    console.error(chalk.red('✗') + ` Could not start a session: ${error instanceof Error ? error.message : error}`);
-    process.exitCode = 1;
-    return false;
+    const reason = `Could not start a session: ${error instanceof Error ? error.message : error}`;
+    out.error(chalk.red('✗') + ` ${reason}`);
+    return { ok: false, stage: 'state', reason };
   }
   let startLockReleased = false;
   const releaseStartLock = (): void => {
@@ -97,103 +180,57 @@ export async function startCommand(options: StartOptions): Promise<boolean> {
   const activeSessionRoots = sessionRoots.filter((root) => hasActiveSession(root));
 
   if (activeSessionRoots.length > 0) {
-    if (options.force) {
-      const existingSessions = activeSessionRoots
-        .map((root) => loadSession(root))
-        .filter((session, index, sessions) => session !== null && sessions.findIndex((candidate) => candidate?.outputDir === session.outputDir && candidate.sessionName === session.sessionName) === index);
-      for (const existing of existingSessions) {
-        if (!existing) continue;
-        let browserAlive = false;
-        try { ab('get url', { session: existing.sessionName, timeoutMs: 5000 }); browserAlive = true; } catch { /* stale browser */ }
-        const serverAlive = existing.serverProcess
-          ? processIdentityMatches(getProcessIdentity(existing.serverProcess.pid), existing.serverProcess)
-          : false;
-        if (browserAlive || serverAlive) {
-          releaseStartLock();
-          console.error(chalk.red('✗') + ' Refusing --force because lifecycle checks still find owned session resources. Run "proofshot stop" first.');
-          process.exit(1);
-        }
-      }
-      for (const root of activeSessionRoots) clearSession(root);
-      console.log(chalk.yellow('⚠') + chalk.dim(' Cleared a session after proving its browser and owned server were stale'));
-    } else {
-      console.log(
-        chalk.yellow('⚠ A session is already active.') +
-          chalk.dim(' Run "proofshot stop" first, or use --force to override.'),
-      );
+    const existingSessions = activeSessionRoots
+      .map((root) => loadSession(root))
+      .filter((session, index, sessions): session is SessionState => session !== null && sessions.findIndex((candidate) => candidate?.outputDir === session.outputDir && candidate.sessionName === session.sessionName) === index);
+    const live = existingSessions.find(sessionResourcesAlive);
+    if (live) {
       releaseStartLock();
-      process.exitCode = 1;
-      return false;
+      const reason = `A session started at ${live.startedAt} still owns a browser or server. Run "proofshot stop" first.`;
+      out.log(chalk.yellow(`⚠ ${reason}`));
+      return { ok: false, stage: 'state', reason };
     }
+    // Its browser and owned server are gone, so nothing can finish it: clear it.
+    for (const root of activeSessionRoots) clearSession(root);
+    for (const stale of existingSessions) {
+      out.log(chalk.yellow('⚠') + chalk.dim(` Cleared a stale session from ${stale.startedAt}; its browser and server were already gone. Unfinalized evidence: ${stale.sessionDir}`));
+    }
+  }
+
+  if (!options.run && !(await isPortOpen(config.devServer.port))) {
+    releaseStartLock();
+    const reason = `Nothing is listening on :${config.devServer.port}. Pass --run "<dev command>" so ProofShot starts the server and records its log, or start the server first.`;
+    out.error(chalk.red('✗') + ` ${reason}`);
+    return { ok: false, stage: 'server', reason };
   }
 
   ensureOutputDir(outputDir);
 
   const sessionDirName = generateSessionDirName(timestamp, options.description || null);
-  const sessionDir = path.join(outputDir, sessionDirName);
-  const sessionName = generateAgentBrowserSessionName(timestamp);
+  const sessionDir = options.sessionDir ? path.resolve(options.sessionDir) : path.join(outputDir, sessionDirName);
+  const sessionName = generateAgentBrowserSessionName(options.sessionDir ? `${timestamp}-${randomUUID().slice(0, 8)}` : timestamp);
   ensureOutputDir(sessionDir);
 
   const videoPath = path.join(sessionDir, 'session.webm');
   const serverErrorLog = path.join(sessionDir, 'server.log');
-
-  let branch = '';
-  let commitSha = '';
-  let dirty = false;
-  let changedFiles: string[] = [];
-  let diffHash: string | null = null;
-  try {
-    branch = execSync('git branch --show-current', {
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-    }).trim();
-  } catch {
-    // Non-fatal outside a git repo.
-  }
-  try {
-    const status = execSync('git status --porcelain', { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trimEnd();
-    dirty = Boolean(status);
-    changedFiles = parseChangedFiles(status);
-    if (dirty) {
-      const diff = execSync('git diff HEAD --binary', { encoding: 'buffer', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 50 * 1024 * 1024 });
-      const untrackedOutput = execSync('git ls-files --others --exclude-standard -z', {
-        encoding: 'buffer',
-        stdio: ['pipe', 'pipe', 'pipe'],
-        maxBuffer: 50 * 1024 * 1024,
-      });
-      const untrackedFiles = untrackedOutput.toString('utf-8').split('\0').filter(Boolean).sort();
-      diffHash = hashWorkingTreeDiff(diff, untrackedFiles);
-    }
-  } catch { /* git provenance remains unavailable */ }
-  try {
-    commitSha = execSync('git rev-parse HEAD', {
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-    }).trim();
-  } catch {
-    // Non-fatal outside a git repo.
-  }
+  const provenance = readGitProvenance(cwd);
 
   writeMetadata(sessionDir, {
-    branch,
-    commitSha,
+    ...provenance,
     startedAt: new Date().toISOString(),
     description: options.description || null,
-    dirty,
-    changedFiles,
-    diffHash,
     proofshotBuildSha: PROOFSHOT_COMMIT,
     scenarioManifest: options.scenarioManifest || null,
   });
 
   let serverAlreadyRunning = true;
   let serverPumpPid: number | null = null;
-  let serverProcess: Awaited<ReturnType<typeof ensureDevServer>>['processIdentity'] = null;
+  let serverProcess: SessionState['serverProcess'] = null;
   let browserOpened = false;
   let recordingStarted = false;
   const ownershipToken = randomUUID();
 
-  const rollback = async (): Promise<void> => {
+  const fail = async (stage: StartStage, reason: string, detail = ''): Promise<StartOutcome> => {
     if (recordingStarted) {
       try { stopRecording(sessionName); } catch { /* continue releasing other resources */ }
     }
@@ -202,7 +239,7 @@ export async function startCommand(options: StartOptions): Promise<boolean> {
     }
     if (serverProcess) {
       try { await terminateOwnedProcessTree(serverProcess); } catch (error) {
-        console.error(chalk.red('✗') + ` Startup rollback could not stop the server: ${error instanceof Error ? error.message : error}`);
+        out.error(chalk.red('✗') + ` Startup rollback could not stop the server: ${error instanceof Error ? error.message : error}`);
       }
     }
     for (const root of sessionRoots) {
@@ -210,66 +247,67 @@ export async function startCommand(options: StartOptions): Promise<boolean> {
     }
     // Failed startup logs and metadata are diagnostic artifacts. Releasing
     // session state must not erase the explanation for the failure.
-    console.error(chalk.dim(`Startup diagnostics retained at ${sessionDir}`));
+    out.error(chalk.dim(`Startup diagnostics retained at ${sessionDir}`));
     try { releaseStartLock(); } catch { /* process exit will leave a recoverable stale claim */ }
+    out.error(chalk.red('✗') + ` ${reason}${detail}`);
+    return { ok: false, stage, reason, sessionDir };
   };
 
   if (options.run) {
-    console.log(chalk.dim(`Starting: ${options.run}`));
+    out.log(chalk.dim(`Starting: ${options.run}`));
     try {
       const serverResult = await ensureDevServer(
         options.run,
         config.devServer.port,
-        config.devServer.startupTimeout,
+        options.ready?.timeoutMs ?? config.devServer.startupTimeout,
         serverErrorLog,
-        { takePort: options.takePort, ownershipToken },
+        { takePort: options.takePort, ownershipToken, cwd, env: options.env, ready: options.ready },
       );
       serverPumpPid = serverResult.pumpPid;
       serverProcess = serverResult.processIdentity;
       serverAlreadyRunning = false;
-      console.log(chalk.green('✓') + ` Dev server started on :${config.devServer.port}`);
-      console.log(chalk.dim(`  Server logs → ${serverErrorLog}`));
-    } catch (error: any) {
-      await rollback();
-      console.error(chalk.red('✗') + ` Failed to start dev server: ${error.message}`);
-      process.exit(1);
+      out.log(chalk.green('✓') + ` Dev server started on :${config.devServer.port}`);
+      out.log(chalk.dim(`  Server logs → ${serverErrorLog}`));
+    } catch (error) {
+      return fail('server', `Failed to start dev server: ${error instanceof Error ? error.message : error}`);
     }
   } else {
-    console.log(chalk.dim('No --run provided, assuming server is already running'));
+    out.log(chalk.yellow('⚠') + chalk.dim(` No --run: the server on :${config.devServer.port} is not ProofShot's, so the proof will have no server log.`));
   }
 
   const baseUrl = `http://localhost:${config.devServer.port}`;
   const openUrl = options.url || baseUrl;
+  const browser = resolveSessionBrowser(config.browser.executablePath);
+  const browserConfig = browser.pass ? { ...config.browser, executablePath: browser.pass } : config.browser;
+  if (browser.source === 'system') out.log(chalk.dim(`Browser: ${browser.path} (${browser.detail})`));
 
-  console.log(chalk.dim('Opening browser...'));
+  out.log(chalk.dim('Opening browser...'));
   try {
     browserOpened = true;
-    openBrowser(openUrl, config.viewport, config.headless, sessionName, config.browser);
-    console.log(chalk.green('✓') + ' Browser ready');
-  } catch (error: any) {
-    await rollback();
-    console.error(
-      chalk.red('✗') +
-        ` Failed to open browser: ${error.message}\n` +
-        chalk.dim('Make sure agent-browser is installed: npm install -g agent-browser'),
+    openBrowser(openUrl, config.viewport, config.headless, sessionName, browserConfig);
+    out.log(chalk.green('✓') + ' Browser ready');
+  } catch (error) {
+    return fail(
+      'browser',
+      `Failed to open browser: ${error instanceof Error ? error.message : error}`,
+      chalk.dim('\nRun "proofshot doctor" to see which browser agent-browser launches.'),
     );
-    process.exit(1);
   }
 
   const RECORDING_RETRIES = 3;
   const RETRY_DELAY_MS = 2000;
-  let lastError: any;
+  let lastError: unknown;
 
   for (let attempt = 1; attempt <= RECORDING_RETRIES; attempt++) {
     try {
       startRecording(videoPath, sessionName);
       recordingStarted = true;
-      console.log(chalk.green('✓') + ' Recording started');
+      out.log(chalk.green('✓') + ' Recording started');
       break;
-    } catch (error: any) {
+    } catch (error) {
       lastError = error;
       if (attempt < RECORDING_RETRIES) {
-        console.log(
+        out.log(
           chalk.yellow('⚠') +
             ` Recording failed (attempt ${attempt}/${RECORDING_RETRIES}), retrying in ${RETRY_DELAY_MS / 1000}s...`,
         );
@@ -279,21 +317,17 @@ export async function startCommand(options: StartOptions): Promise<boolean> {
   }
 
   if (!recordingStarted) {
-    await rollback();
-    console.error(
-      chalk.red('✗') +
-        ` Failed to initialize recording after ${RECORDING_RETRIES} attempts: ${lastError?.message}\n` +
-        chalk.dim('Recording is required — ProofShot cannot proceed without video capture.\n') +
-        chalk.dim('Troubleshooting:\n') +
-        chalk.dim('  1. Make sure agent-browser is installed and running\n') +
-        chalk.dim('  2. Try "proofshot clean" then re-run "proofshot start"\n') +
-        chalk.dim('  3. If the port was already in use, stop the old server first'),
+    return fail(
+      'recording',
+      `Failed to initialize recording after ${RECORDING_RETRIES} attempts: ${lastError instanceof Error ? lastError.message : lastError}`,
+      chalk.dim('\nRecording is required — ProofShot cannot proceed without video capture.') +
+        chalk.dim('\nRun "proofshot doctor"; if the port was already in use, stop the old server first.'),
     );
-    process.exit(1);
   }
 
+  let session: SessionState;
   try {
-    saveSession({
+    session = {
       schemaVersion: 2,
       ownershipToken,
       startedAt: new Date().toISOString(),
@@ -317,42 +351,47 @@ export async function startCommand(options: StartOptions): Promise<boolean> {
       browserVersion: readBrowserString('navigator.userAgent', sessionName),
       agentBrowserVersion: readAgentBrowserVersion(),
       proofshotCommit: PROOFSHOT_COMMIT,
-    });
+    };
+    saveSession(session);
 
     // `exec`/`stop` look in the configured output dir. If --output moved this
     // session elsewhere, leave a breadcrumb there so they can still find it.
-    if (options.output) {
+    if (outputDir !== defaultOutputDir) {
       writeSessionPointer(defaultOutputDir, outputDir);
     }
   } catch (error) {
-    await rollback();
-    console.error(chalk.red('✗') + ` Failed to save session state: ${error instanceof Error ? error.message : error}`);
-    process.exit(1);
+    return fail('state', `Failed to save session state: ${error instanceof Error ? error.message : error}`);
   }
 
-  console.log('');
-  console.log(chalk.green.bold('✅ ProofShot session started'));
-  console.log('');
-  console.log(`Server:     ${options.run ? chalk.cyan(options.run) : chalk.dim('external')} on :${config.devServer.port}`);
-  console.log(`Browser:    Chromium (${config.headless ? 'headless' : 'headed'})`);
-  console.log(`Session:    ${chalk.dim(sessionName)}`);
-  console.log(`Recording:  ${chalk.dim(videoPath)}`);
-  console.log(`Errors log: ${chalk.dim(serverErrorLog)}`);
+  out.log('');
+  out.log(chalk.green.bold('✅ ProofShot session started'));
+  out.log('');
+  out.log(`Server:     ${options.run ? chalk.cyan(options.run) : chalk.dim('external')} on :${config.devServer.port}`);
+  out.log(`Browser:    ${browser.path ?? 'agent-browser default'} (${config.headless ? 'headless' : 'headed'})`);
+  out.log(`Session:    ${chalk.dim(sessionName)}`);
+  out.log(`Recording:  ${chalk.dim(videoPath)}`);
+  out.log(`Errors log: ${chalk.dim(serverErrorLog)}`);
 
   if (options.description) {
-    console.log(`Verifying:  ${chalk.white(options.description)}`);
+    out.log(`Verifying:  ${chalk.white(options.description)}`);
   }
 
-  console.log('');
-  console.log(chalk.dim('Use proofshot exec to navigate and test:'));
-  console.log(chalk.dim('  proofshot exec snapshot -i            # See interactive elements'));
-  console.log(chalk.dim('  proofshot exec click @e3              # Click an element'));
-  console.log(chalk.dim('  proofshot exec fill @e2 "text"        # Fill a form field'));
-  console.log(chalk.dim('  proofshot exec screenshot step.png    # Capture a moment'));
-  console.log('');
-  console.log(`When done, run: ${chalk.white('proofshot stop')}`);
+  out.log('');
+  out.log(chalk.dim('Use proofshot exec to navigate and test:'));
+  out.log(chalk.dim('  proofshot exec snapshot -i            # See interactive elements'));
+  out.log(chalk.dim('  proofshot exec click @e3              # Click an element'));
+  out.log(chalk.dim('  proofshot exec fill @e2 "text"        # Fill a form field'));
+  out.log(chalk.dim('  proofshot screenshot step             # Capture a moment (step.png)'));
+  out.log('');
+  out.log(`When done, run: ${chalk.white('proofshot stop')}`);
   releaseStartLock();
-  return true;
+  return { ok: true, session };
+}
+
+export async function startCommand(options: StartOptions): Promise<boolean> {
+  const outcome = await startSession(options);
+  if (!outcome.ok) process.exitCode = 1;
+  return outcome.ok;
 }
 
 function parseBrowserValue(raw: string): unknown {
