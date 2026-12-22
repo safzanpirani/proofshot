@@ -143,6 +143,7 @@ Start a verification session: browser, recording, error capture.
 ```bash
 proofshot start --port 3000                            # Server already running on :3000
 proofshot start --run "npm run dev" --port 3000         # Start and capture server
+proofshot start --run 'next dev -p $PORT' --port 3100    # A command that says $PORT gets --port in it
 proofshot start --description "Verify checkout flow"    # Add description to report
 proofshot start --url http://localhost:3000/login       # Open specific URL
 proofshot start --headed                                # Show browser (debugging)

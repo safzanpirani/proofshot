@@ -122,6 +122,15 @@ function readGitProvenance(cwd: string): GitProvenance {
 }
 
 /**
+ * A --run command that says $PORT gets the session's port, as a scenario's
+ * start does. Any other command keeps the caller's environment: a dev script
+ * may start several servers, and PORT would send them all to one port.
+ */
+function serverEnv(command: string, port: number): NodeJS.ProcessEnv | undefined {
+  return /\$(?:PORT\b|\{PORT\b)/.test(command) ? { ...process.env, PORT: String(port) } : undefined;
+}
+
+/**
  * True when a saved session still owns a live browser or server. Any browser
  * command would launch a fresh browser for a dead session, so ask agent-browser
  * which sessions are running instead; when it cannot say, assume alive.
@@ -261,7 +270,7 @@ export async function startSession(options: StartOptions): Promise<StartOutcome>
         config.devServer.port,
         options.ready?.timeoutMs ?? config.devServer.startupTimeout,
         serverErrorLog,
-        { takePort: options.takePort, ownershipToken, cwd, env: options.env, ready: options.ready },
+        { takePort: options.takePort, ownershipToken, cwd, env: options.env ?? serverEnv(options.run, config.devServer.port), ready: options.ready },
       );
       serverPumpPid = serverResult.pumpPid;
       serverProcess = serverResult.processIdentity;

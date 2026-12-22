@@ -207,6 +207,20 @@ describe('startCommand', () => {
     expect(mocks.releaseSessionStartLock).toHaveBeenCalled();
   });
 
+  it.each([
+    ['python3 -m http.server $PORT', '8792'],
+    ['next dev -p ${PORT:-3000}', '8792'],
+    ['pnpm dev', undefined],
+  ])('gives "%s" PORT=%s', async (run, expected) => {
+    mocks.ensureDevServer.mockResolvedValue({ pumpPid: 1, processIdentity: { pid: 1, startTime: '', command: '', ownershipToken: '' } });
+
+    await startCommand({ run, port: 8792 });
+
+    const { env } = mocks.ensureDevServer.mock.calls[0]![4];
+    expect(env?.PORT).toBe(expected);
+    if (expected) expect(env.PATH).toBe(process.env.PATH);
+  });
+
   it('preserves server diagnostics while releasing state after startup fails', async () => {
     const output = fs.mkdtempSync(path.join(os.tmpdir(), 'proofshot-start-failed-'));
     const sessionDir = path.join(output, '2026-04-08_07-28-00_test');
