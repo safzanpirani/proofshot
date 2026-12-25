@@ -247,6 +247,21 @@ describe('execCommand local assertions and logging', () => {
     expect(mocks.saveSession).not.toHaveBeenCalled();
   });
 
+  it('does not accept a viewport that reverts right after it matched', async () => {
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now += 100);
+    vi.spyOn(Atomics, 'wait').mockReturnValue('timed-out');
+    let resizes = 0;
+    let reads = 0;
+    mocks.abArgs.mockImplementation((args: string[]) => {
+      if (args[0] === 'set') { resizes++; return 'Done'; }
+      return JSON.stringify(resizes >= 3 || reads++ === 0 ? { width: 390, height: 844 } : { width: 1280, height: 720 });
+    });
+    await execCommand(['set', 'viewport', '390', '844']);
+    expect(resizes).toBe(3);
+    expect(readSessionLog(sessionDir).entries[0]).toMatchObject({ success: true, exitStatus: 0 });
+  });
+
   it('records a recovered viewport as successful', async () => {
     let now = Date.now();
     vi.spyOn(Date, 'now').mockImplementation(() => now += 500);

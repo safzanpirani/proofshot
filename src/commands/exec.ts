@@ -493,10 +493,13 @@ function readViewport(sessionName: string): { width: number; height: number } | 
 }
 
 /**
- * agent-browser 0.35 drops `set viewport` about half the time while a
- * recording is active, and re-issuing the identical size is ignored as well.
- * Resizing to a neighbouring size first and then to the requested one lands
- * reliably, so the retry nudges before it retries.
+ * agent-browser drops `set viewport` about half the time while a recording is
+ * active (0.35, 0.36), and re-issuing the identical size is ignored as well.
+ * Some drops show the new size for a few milliseconds before the old one
+ * returns, so a size counts only once it has held for `holdMs`.
+ * A retry resizes to a neighbouring size and then, after a pause, to the
+ * requested one. Without the pause it lands in half the tries, with it in six
+ * of seven, so five tries in all are enough.
  */
 function settleViewport(
   sessionName: string,
@@ -504,22 +507,27 @@ function settleViewport(
   height: number,
   setArgs: readonly string[],
 ): { width: number; height: number } | null {
-  const deadlineMs = 1500;
+  const tries = 5;
+  const deadlineMs = 750;
   const stepMs = 150;
+  const holdMs = 300;
+  const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
   let last: { width: number; height: number } | null = null;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 1; attempt <= tries; attempt += 1) {
     const started = Date.now();
-    while (Date.now() - started < deadlineMs) {
+    let matchedAt: number | null = null;
+    while (matchedAt !== null || Date.now() - started < deadlineMs) {
       last = readViewport(sessionName);
-      if (last && last.width === width && last.height === height) return last;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, stepMs);
+      if (last?.width !== width || last.height !== height) matchedAt = null;
+      else if (matchedAt === null) matchedAt = Date.now();
+      else if (Date.now() - matchedAt >= holdMs) return last;
+      pause(stepMs);
     }
-    if (attempt === 0) {
+    if (attempt < tries) {
       try {
         const nudge = setArgs.map((arg, index) => (index === 2 ? String(width + 1) : index === 3 ? String(height + 1) : arg));
         abArgs(nudge, { timeoutMs: 60000, session: sessionName });
-        // A read between the two resizes is what makes the second one land.
-        readViewport(sessionName);
+        pause(holdMs);
         abArgs(setArgs, { timeoutMs: 60000, session: sessionName });
       } catch {
         return last;
