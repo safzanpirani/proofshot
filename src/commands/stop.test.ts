@@ -12,7 +12,8 @@ vi.mock('child_process', async (importOriginal) => ({
 
 import { buildManifest, getActionLogIssues, markdownCodeBlock, stopCommand, trimVideo, validateVideo } from './stop.js';
 import { startSession } from './start.js';
-import { loadSession } from '../session/state.js';
+import * as state from '../session/state.js';
+import * as processes from '../utils/process.js';
 import * as port from '../utils/port.js';
 import type { SessionLogEntry } from './exec.js';
 
@@ -45,6 +46,73 @@ afterEach(() => {
 });
 
 describe('recording startup recovery', () => {
+  it('does not discard a recording that became active before stop acquired the lock', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'proofshot-race-'));
+    tempDirs.push(cwd);
+    const reporter = { log: vi.fn(), error: vi.fn() };
+    const previousExit = process.exitCode;
+    const listening = vi.spyOn(port, 'isPortOpen').mockResolvedValue(true);
+    const settle = vi.spyOn(Atomics, 'wait').mockReturnValue('timed-out');
+    execFileSyncMock.mockReturnValue('{}');
+    vi.useFakeTimers();
+    try {
+      const first = await startSession({ cwd, stateRoot: path.join(cwd, 'first'), reporter });
+      const stateRoot = path.join(cwd, 'second');
+      const second = await startSession({ cwd, stateRoot, reporter });
+      if (!first.ok || !second.ok) throw new Error('Session setup failed');
+      expect(second.session.sessionName).not.toBe(first.session.sessionName);
+      execFileSyncMock.mockClear();
+      // The first read sees startup's pending state; the locked read sees its final write.
+      const read = vi.spyOn(state, 'loadSession').mockReturnValueOnce({ ...second.session, recordingActive: false });
+      try {
+        await stopCommand({ cwd, stateRoot, reporter });
+      } finally {
+        read.mockRestore();
+      }
+      expect(process.exitCode).toBe(1);
+      expect(state.loadSession(stateRoot)?.recordingActive).toBe(true);
+      expect(execFileSyncMock).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      settle.mockRestore();
+      listening.mockRestore();
+      process.exitCode = previousExit;
+    }
+  });
+
+  it('retries a refused server cleanup without closing a browser kept by --no-close', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'proofshot-server-'));
+    tempDirs.push(cwd);
+    const reporter = { log: vi.fn(), error: vi.fn() };
+    const previousExit = process.exitCode;
+    const listening = vi.spyOn(port, 'isPortOpen').mockResolvedValue(true);
+    const settle = vi.spyOn(Atomics, 'wait').mockReturnValue('timed-out');
+    const terminate = vi.spyOn(processes, 'terminateOwnedProcessTree')
+      .mockRejectedValueOnce(new Error('refused')).mockResolvedValue(undefined);
+    execFileSyncMock.mockReturnValue('{}');
+    try {
+      const options = { cwd, stateRoot: cwd, reporter, noClose: true };
+      const started = await startSession(options);
+      if (!started.ok) throw new Error(started.reason);
+      const serverProcess = { pid: 123, startTime: 'now', command: 'log-pump', ownershipToken: started.session.ownershipToken };
+      state.saveSession({ ...started.session, serverProcess, serverAlreadyRunning: false });
+      await stopCommand(options);
+      expect(state.loadSession(cwd)?.serverProcess).toEqual(serverProcess);
+      execFileSyncMock.mockClear();
+      process.exitCode = undefined;
+      await stopCommand(options);
+      expect(process.exitCode).toBeUndefined();
+      expect(terminate).toHaveBeenCalledTimes(2);
+      expect(execFileSyncMock).not.toHaveBeenCalled();
+      expect(state.loadSession(cwd)).toBeNull();
+    } finally {
+      settle.mockRestore();
+      terminate.mockRestore();
+      listening.mockRestore();
+      process.exitCode = previousExit;
+    }
+  });
+
   it('keeps the original browser reachable through stop until cleanup succeeds', async () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'proofshot-recover-'));
     tempDirs.push(cwd);
@@ -64,7 +132,7 @@ describe('recording startup recovery', () => {
       const [, name, op] = args;
       if (op === 'open') active = name;
       else if (op === 'record') {
-        const saved = loadSession(stateRoot);
+        const saved = state.loadSession(stateRoot);
         pendingDuringRecord = saved?.sessionName === active && saved?.recordingActive === false;
         throw new Error('record timed out');
       } else if (op === 'close') {
@@ -81,18 +149,18 @@ describe('recording startup recovery', () => {
       expect(pendingDuringRecord).toBe(true);
       expect(reporter.error).toHaveBeenCalledWith(expect.stringContaining('close timed out'));
       expect(reporter.error).toHaveBeenCalledWith(expect.stringContaining('proofshot stop'));
-      const pending = loadSession(stateRoot)!;
+      const pending = state.loadSession(stateRoot)!;
       expect(pending.sessionName).toBe(active);
       await stopCommand({ cwd, stateRoot, reporter });
       expect(process.exitCode).toBe(1);
-      expect(loadSession(stateRoot)?.ownershipToken).toBe(pending.ownershipToken);
+      expect(state.loadSession(stateRoot)?.ownershipToken).toBe(pending.ownershipToken);
       process.exitCode = undefined;
       canClose = true;
       await stopCommand({ cwd, stateRoot, reporter });
       expect(process.exitCode).toBeUndefined();
       expect(closed).toEqual([active, active, active]);
-      expect(loadSession(stateRoot)).toBeNull();
-      expect(loadSession(output)).toBeNull();
+      expect(state.loadSession(stateRoot)).toBeNull();
+      expect(state.loadSession(output)).toBeNull();
       expect(fs.existsSync(path.join(pending.sessionDir, 'result.json'))).toBe(false);
     } finally {
       vi.useRealTimers();

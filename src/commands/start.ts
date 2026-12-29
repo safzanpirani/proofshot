@@ -217,7 +217,8 @@ export async function startSession(options: StartOptions): Promise<StartOutcome>
 
   const sessionDirName = generateSessionDirName(timestamp, options.description || null);
   const sessionDir = options.sessionDir ? path.resolve(options.sessionDir) : path.join(outputDir, sessionDirName);
-  const sessionName = generateAgentBrowserSessionName(options.sessionDir ? `${timestamp}-${randomUUID().slice(0, 8)}` : timestamp);
+  // Session names are global to agent-browser, but the start lock covers only one root.
+  const sessionName = generateAgentBrowserSessionName(`${timestamp}-${randomUUID().slice(0, 8)}`);
   ensureOutputDir(sessionDir);
 
   const videoPath = path.join(sessionDir, 'session.webm');

@@ -39,6 +39,8 @@ export interface SessionState {
     ownershipToken: string;
   } | null;
   recordingActive: boolean;
+  /** False when only the owned server still needs cleanup (including --no-close). */
+  browserCleanupPending?: boolean;
   viewport?: { width: number; height: number };
   initialViewport: { width: number; height: number };
   viewportChanges: Array<{ width: number; height: number; timestamp: string }>;

@@ -128,12 +128,16 @@ export async function stopCommand(options: StopOptions): Promise<StopSummary | n
     let lock;
     try {
       lock = acquireSessionStartLock(outputDir);
-      if (loadSession(outputDir)?.ownershipToken !== session.ownershipToken) throw new Error('The session changed.');
-      if (options.noClose) throw new Error('Run "proofshot stop" without --no-close to finish cleanup.');
+      const current = loadSession(outputDir);
+      if (current?.ownershipToken !== session.ownershipToken || current.recordingActive) {
+        throw new Error('The session changed. Run "proofshot stop" again.');
+      }
+      const closePending = current.browserCleanupPending !== false;
+      if (closePending && options.noClose) throw new Error('Run "proofshot stop" without --no-close to finish cleanup.');
       try {
-        closeBrowser(session.sessionName);
+        if (closePending) closeBrowser(current.sessionName);
       } finally {
-        if (session.serverProcess) await terminateOwnedProcessTree(session.serverProcess);
+        if (current.serverProcess) await terminateOwnedProcessTree(current.serverProcess);
       }
       clearSession(outputDir);
       out.log(`Cleaned up ${session.sessionName}. No recording was finalized.`);
@@ -356,7 +360,11 @@ export async function stopCommand(options: StopOptions): Promise<StopSummary | n
   }
 
   if (serverCleanupSafe && browserCleanupSafe) clearSession(outputDir);
-  else saveSession({ ...session, recordingActive: false });
+  else saveSession({
+    ...session, recordingActive: false, browserCleanupPending: !browserCleanupSafe,
+    serverProcess: serverCleanupSafe ? null : session.serverProcess,
+    serverPumpPid: serverCleanupSafe ? null : session.serverPumpPid,
+  });
   fs.writeFileSync(summaryPath, generateProofSummary(summaryData));
   writeJsonAtomic(resultPath, {
     schemaVersion: 2,
