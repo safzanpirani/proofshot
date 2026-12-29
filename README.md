@@ -152,6 +152,8 @@ proofshot start --run "npm run dev" --take-port         # Deliberately take an o
 
 Without `--run`, ProofShot refuses to start unless a server already listens on the port, and the proof has no server log. A session left behind by a crash (its browser and server are gone) is cleared automatically on the next `start`; a session that still owns a browser or server needs `proofshot stop`.
 
+If `start` times out during recording setup, run `proofshot stop` in the same directory. It closes the unfinished session without generating proof.
+
 When `agent-browser` reports that it has no browser, ProofShot passes an installed system Chrome or Chromium. `proofshot doctor` shows which browser a session will use.
 ```
 

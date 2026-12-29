@@ -232,27 +232,45 @@ export async function startSession(options: StartOptions): Promise<StartOutcome>
     scenarioManifest: options.scenarioManifest || null,
   });
 
-  let serverAlreadyRunning = true;
-  let serverPumpPid: number | null = null;
-  let serverProcess: SessionState['serverProcess'] = null;
+  const ownershipToken = randomUUID();
+  // Save ownership before the first browser call: even an interrupted start
+  // must be recoverable by stop, but exec must not use it as a recording.
+  const session: SessionState = {
+    schemaVersion: 2, ownershipToken, startedAt: new Date().toISOString(),
+    description: options.description || null, outputDir, sessionDir, sessionName, videoPath, serverErrorLog,
+    port: config.devServer.port, serverCommand: options.run || null,
+    serverAlreadyRunning: true, serverPumpPid: null, serverProcess: null,
+    recordingActive: false,
+    viewport: { width: config.viewport.width, height: config.viewport.height },
+    initialViewport: { width: config.viewport.width, height: config.viewport.height },
+    viewportChanges: [], headless: config.headless, deviceScaleFactor: 1, proofshotCommit: PROOFSHOT_COMMIT,
+  };
   let browserOpened = false;
   let recordingStarted = false;
-  const ownershipToken = randomUUID();
 
   const fail = async (stage: StartStage, reason: string, detail = ''): Promise<StartOutcome> => {
+    let cleanupFailed = false;
     if (recordingStarted) {
       try { stopRecording(sessionName); } catch { /* continue releasing other resources */ }
     }
     if (browserOpened) {
-      try { closeBrowser(sessionName); } catch { /* continue releasing other resources */ }
+      try { closeBrowser(sessionName); } catch (error) {
+        cleanupFailed = true;
+        out.error(`Could not close ${sessionName}: ${error instanceof Error ? error.message : error}`);
+      }
     }
-    if (serverProcess) {
-      try { await terminateOwnedProcessTree(serverProcess); } catch (error) {
+    if (session.serverProcess) {
+      try { await terminateOwnedProcessTree(session.serverProcess); } catch (error) {
+        cleanupFailed = true;
         out.error(chalk.red('✗') + ` Startup rollback could not stop the server: ${error instanceof Error ? error.message : error}`);
       }
     }
-    for (const root of sessionRoots) {
-      try { clearSession(root); } catch { /* continue releasing other state */ }
+    if (cleanupFailed && browserOpened) {
+      out.error(`Run "proofshot stop" to retry cleanup of ${sessionName}.`);
+    } else {
+      for (const root of sessionRoots) {
+        try { clearSession(root); } catch { /* continue releasing other state */ }
+      }
     }
     // Failed startup logs and metadata are diagnostic artifacts. Releasing
     // session state must not erase the explanation for the failure.
@@ -272,9 +290,9 @@ export async function startSession(options: StartOptions): Promise<StartOutcome>
         serverErrorLog,
         { takePort: options.takePort, ownershipToken, cwd, env: options.env ?? serverEnv(options.run, config.devServer.port), ready: options.ready },
       );
-      serverPumpPid = serverResult.pumpPid;
-      serverProcess = serverResult.processIdentity;
-      serverAlreadyRunning = false;
+      session.serverPumpPid = serverResult.pumpPid;
+      session.serverProcess = serverResult.processIdentity;
+      session.serverAlreadyRunning = false;
       out.log(chalk.green('✓') + ` Dev server started on :${config.devServer.port}`);
       out.log(chalk.dim(`  Server logs → ${serverErrorLog}`));
     } catch (error) {
@@ -289,6 +307,13 @@ export async function startSession(options: StartOptions): Promise<StartOutcome>
   const browser = resolveSessionBrowser(config.browser.executablePath);
   const browserConfig = browser.pass ? { ...config.browser, executablePath: browser.pass } : config.browser;
   if (browser.source === 'system') out.log(chalk.dim(`Browser: ${browser.path} (${browser.detail})`));
+
+  try {
+    saveSession(session);
+    if (outputDir !== defaultOutputDir) writeSessionPointer(defaultOutputDir, outputDir);
+  } catch (error) {
+    return fail('state', `Failed to save session state: ${error instanceof Error ? error.message : error}`);
+  }
 
   out.log(chalk.dim('Opening browser...'));
   try {
@@ -334,40 +359,13 @@ export async function startSession(options: StartOptions): Promise<StartOutcome>
     );
   }
 
-  let session: SessionState;
   try {
-    session = {
-      schemaVersion: 2,
-      ownershipToken,
-      startedAt: new Date().toISOString(),
-      description: options.description || null,
-      outputDir,
-      sessionDir,
-      sessionName,
-      videoPath,
-      serverErrorLog,
-      port: config.devServer.port,
-      serverCommand: options.run || null,
-      serverAlreadyRunning,
-      serverPumpPid,
-      serverProcess,
-      recordingActive: true,
-      viewport: { width: config.viewport.width, height: config.viewport.height },
-      initialViewport: { width: config.viewport.width, height: config.viewport.height },
-      viewportChanges: [],
-      headless: config.headless,
-      deviceScaleFactor: readBrowserNumber('window.devicePixelRatio', sessionName) ?? 1,
-      browserVersion: readBrowserString('navigator.userAgent', sessionName),
-      agentBrowserVersion: readAgentBrowserVersion(),
-      proofshotCommit: PROOFSHOT_COMMIT,
-    };
+    session.startedAt = new Date().toISOString();
+    session.deviceScaleFactor = readBrowserNumber('window.devicePixelRatio', sessionName) ?? 1;
+    session.browserVersion = readBrowserString('navigator.userAgent', sessionName);
+    session.agentBrowserVersion = readAgentBrowserVersion();
+    session.recordingActive = true;
     saveSession(session);
-
-    // `exec`/`stop` look in the configured output dir. If --output moved this
-    // session elsewhere, leave a breadcrumb there so they can still find it.
-    if (outputDir !== defaultOutputDir) {
-      writeSessionPointer(defaultOutputDir, outputDir);
-    }
   } catch (error) {
     return fail('state', `Failed to save session state: ${error instanceof Error ? error.message : error}`);
   }

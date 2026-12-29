@@ -151,7 +151,7 @@ describe('startCommand', () => {
     expect(process.exitCode).toBe(1);
     expect(mocks.startRecording).toHaveBeenCalledTimes(3);
     expect(mocks.closeBrowser).toHaveBeenCalledTimes(1);
-    expect(mocks.saveSession).not.toHaveBeenCalled();
+    expect(mocks.clearSession).toHaveBeenCalledWith(path.resolve('./proofshot-artifacts'));
   });
 
   it('does not try to stop recording when recording never started', async () => {
@@ -177,7 +177,7 @@ describe('startCommand', () => {
     expect(process.exitCode).toBe(1);
     expect(mocks.closeBrowser).toHaveBeenCalledTimes(1);
     expect(mocks.startRecording).not.toHaveBeenCalled();
-    expect(mocks.saveSession).not.toHaveBeenCalled();
+    expect(mocks.clearSession).toHaveBeenCalledWith(path.resolve('./proofshot-artifacts'));
   });
 
   it('passes an installed system browser when agent-browser has none', async () => {
@@ -309,7 +309,7 @@ describe('startCommand', () => {
     expect(mocks.saveSession).toHaveBeenCalled();
   });
 
-  it.each(['session state', 'session pointer'])('rolls back every acquired resource when writing %s fails', async (failure) => {
+  it.each(['session state', 'session pointer', 'final state'])('rolls back every acquired resource when writing %s fails', async (failure) => {
     const serverProcess = {
       pid: 4321,
       startTime: 'Sat Aug 30 12:00:00 2026',
@@ -318,6 +318,7 @@ describe('startCommand', () => {
     };
     mocks.ensureDevServer.mockResolvedValue({ pumpPid: 4321, processIdentity: serverProcess });
     if (failure === 'session state') mocks.saveSession.mockImplementation(() => { throw new Error('state write failed'); });
+    else if (failure === 'final state') mocks.saveSession.mockReturnValueOnce(undefined).mockImplementationOnce(() => { throw new Error('final write failed'); });
     else mocks.writeSessionPointer.mockImplementation(() => { throw new Error('pointer write failed'); });
 
     await expect(startCommand({
@@ -325,8 +326,12 @@ describe('startCommand', () => {
       run: 'pnpm dev',
     })).resolves.toBe(false);
 
-    expect(mocks.stopRecording).toHaveBeenCalledWith('proofshot-2026-04-08_07-28-00');
-    expect(mocks.closeBrowser).toHaveBeenCalledWith('proofshot-2026-04-08_07-28-00');
+    if (failure === 'final state') {
+      expect(mocks.stopRecording).toHaveBeenCalledWith('proofshot-2026-04-08_07-28-00');
+      expect(mocks.closeBrowser).toHaveBeenCalledWith('proofshot-2026-04-08_07-28-00');
+    } else {
+      expect(mocks.openBrowser).not.toHaveBeenCalled();
+    }
     expect(mocks.terminateOwnedProcessTree).toHaveBeenCalledWith(serverProcess);
     expect(mocks.clearSession).toHaveBeenCalledWith(path.resolve('./proofshot-artifacts'));
     expect(mocks.clearSession).toHaveBeenCalledWith('/tmp/proofshot-custom-output');

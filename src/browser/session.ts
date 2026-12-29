@@ -49,8 +49,16 @@ export function openBrowser(
 export function closeBrowser(sessionName?: string): void {
   try {
     abArgs(['close'], { session: sessionName });
-  } catch {
-    // Browser may already be closed — that's fine
+  } catch (error) {
+    // A lost reply is safe only if the named session is actually gone.
+    if (sessionName) {
+      try {
+        const list = JSON.parse(abArgs(['session', 'list', '--json'], { timeoutMs: 5000 }));
+        const sessions = list?.data?.sessions;
+        if (Array.isArray(sessions) && sessions.every((name) => typeof name === 'string' && name !== sessionName)) return;
+      } catch { /* report the original close error */ }
+    }
+    throw error;
   }
 }
 

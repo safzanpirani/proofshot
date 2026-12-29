@@ -10,7 +10,10 @@ vi.mock('child_process', async (importOriginal) => ({
   execFileSync: execFileSyncMock,
 }));
 
-import { buildManifest, getActionLogIssues, markdownCodeBlock, trimVideo, validateVideo } from './stop.js';
+import { buildManifest, getActionLogIssues, markdownCodeBlock, stopCommand, trimVideo, validateVideo } from './stop.js';
+import { startSession } from './start.js';
+import { loadSession } from '../session/state.js';
+import * as port from '../utils/port.js';
 import type { SessionLogEntry } from './exec.js';
 
 const tempDirs: string[] = [];
@@ -36,9 +39,67 @@ function action(overrides: Partial<SessionLogEntry> = {}): SessionLogEntry {
   };
 }
 
-beforeEach(() => execFileSyncMock.mockReset());
+beforeEach(() => { execFileSyncMock.mockReset(); });
 afterEach(() => {
   for (const tempDir of tempDirs.splice(0)) fs.rmSync(tempDir, { recursive: true, force: true });
+});
+
+describe('recording startup recovery', () => {
+  it('keeps the original browser reachable through stop until cleanup succeeds', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'proofshot-recover-'));
+    tempDirs.push(cwd);
+    const stateRoot = path.join(cwd, 'default');
+    const output = path.join(cwd, 'custom');
+    const reporter = { log: vi.fn(), error: vi.fn() };
+    const previousExit = process.exitCode;
+    const listening = vi.spyOn(port, 'isPortOpen').mockResolvedValue(true);
+    const closed: string[] = [];
+    let active: string | undefined;
+    let canClose = false;
+    let pendingDuringRecord = false;
+    execFileSyncMock.mockImplementation((cmd: string, args: string[]) => {
+      if (cmd !== 'agent-browser') throw new Error(`Unexpected program: ${cmd}`);
+      if (args[0] === 'doctor') return '{}';
+      if (args[0] === 'session') return JSON.stringify({ data: { sessions: [active] } });
+      const [, name, op] = args;
+      if (op === 'open') active = name;
+      else if (op === 'record') {
+        const saved = loadSession(stateRoot);
+        pendingDuringRecord = saved?.sessionName === active && saved?.recordingActive === false;
+        throw new Error('record timed out');
+      } else if (op === 'close') {
+        closed.push(name);
+        if (!canClose) throw new Error('close timed out');
+      } else if (op !== 'set') throw new Error(`Unexpected recovery command: ${op}`);
+      return 'OK';
+    });
+    vi.useFakeTimers();
+    try {
+      const starting = startSession({ cwd, stateRoot, output, reporter });
+      await vi.runAllTimersAsync();
+      expect(await starting).toMatchObject({ ok: false, stage: 'recording' });
+      expect(pendingDuringRecord).toBe(true);
+      expect(reporter.error).toHaveBeenCalledWith(expect.stringContaining('close timed out'));
+      expect(reporter.error).toHaveBeenCalledWith(expect.stringContaining('proofshot stop'));
+      const pending = loadSession(stateRoot)!;
+      expect(pending.sessionName).toBe(active);
+      await stopCommand({ cwd, stateRoot, reporter });
+      expect(process.exitCode).toBe(1);
+      expect(loadSession(stateRoot)?.ownershipToken).toBe(pending.ownershipToken);
+      process.exitCode = undefined;
+      canClose = true;
+      await stopCommand({ cwd, stateRoot, reporter });
+      expect(process.exitCode).toBeUndefined();
+      expect(closed).toEqual([active, active, active]);
+      expect(loadSession(stateRoot)).toBeNull();
+      expect(loadSession(output)).toBeNull();
+      expect(fs.existsSync(path.join(pending.sessionDir, 'result.json'))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      listening.mockRestore();
+      process.exitCode = previousExit;
+    }
+  });
 });
 
 describe('validateVideo', () => {

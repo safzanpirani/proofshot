@@ -7,7 +7,7 @@ import { consoleReporter, type Reporter } from '../utils/reporter.js';
 import { setAgentBrowserDefaults } from '../utils/exec.js';
 import { closeBrowser, getConsoleErrors, getConsoleOutput, getConsoleOutputJson } from '../browser/session.js';
 import { stopRecording } from '../browser/capture.js';
-import { loadSession, clearSession, saveSession } from '../session/state.js';
+import { acquireSessionStartLock, releaseSessionStartLock, loadSession, clearSession, saveSession } from '../session/state.js';
 import { terminateOwnedProcessTree } from '../utils/process.js';
 import { writeViewer, type TimestampedLogEntry } from '../artifacts/viewer.js';
 import { extractServerErrors } from '../utils/error-patterns.js';
@@ -123,6 +123,29 @@ export async function stopCommand(options: StopOptions): Promise<StopSummary | n
     return null;
   }
 
+  if (!session.recordingActive) {
+    // Do not collect evidence or reopen a browser for an interrupted start.
+    let lock;
+    try {
+      lock = acquireSessionStartLock(outputDir);
+      if (loadSession(outputDir)?.ownershipToken !== session.ownershipToken) throw new Error('The session changed.');
+      if (options.noClose) throw new Error('Run "proofshot stop" without --no-close to finish cleanup.');
+      try {
+        closeBrowser(session.sessionName);
+      } finally {
+        if (session.serverProcess) await terminateOwnedProcessTree(session.serverProcess);
+      }
+      clearSession(outputDir);
+      out.log(`Cleaned up ${session.sessionName}. No recording was finalized.`);
+    } catch (error) {
+      out.error(`Could not clean up ${session.sessionName}: ${error instanceof Error ? error.message : error}`);
+      process.exitCode = 1;
+    } finally {
+      if (lock) releaseSessionStartLock(lock);
+    }
+    return null;
+  }
+
   const startTime = new Date(session.startedAt).getTime();
   const durationMs = Date.now() - startTime;
   const durationSec = Math.round(durationMs / 1000);
@@ -167,9 +190,13 @@ export async function stopCommand(options: StopOptions): Promise<StopSummary | n
   }
 
   // Step 3: Close browser (unless --no-close)
+  let browserCleanupSafe = true;
   if (!options.noClose) {
     out.log(chalk.dim('Closing browser...'));
-    closeBrowser(session.sessionName);
+    try { closeBrowser(session.sessionName); } catch (error) {
+      browserCleanupSafe = false;
+      incompleteReasons.push(`Browser cleanup failed: ${error instanceof Error ? error.message : error}. Run "proofshot stop" again.`);
+    }
   }
 
   // Step 4: Read server log (with timestamp parsing)
@@ -328,8 +355,8 @@ export async function stopCommand(options: StopOptions): Promise<StopSummary | n
     }
   }
 
-  if (serverCleanupSafe) clearSession(outputDir);
-  else saveSession(session);
+  if (serverCleanupSafe && browserCleanupSafe) clearSession(outputDir);
+  else saveSession({ ...session, recordingActive: false });
   fs.writeFileSync(summaryPath, generateProofSummary(summaryData));
   writeJsonAtomic(resultPath, {
     schemaVersion: 2,
