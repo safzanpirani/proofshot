@@ -60,16 +60,14 @@ ProofShot uses a three-phase model: **start**, **exec** (repeated), **stop**.
 proofshot start --run "npm run dev" --port 3000 --description "Login flow"
 ```
 
-1. Acquire an atomic start lock and reject an active session
-2. Refuse an occupied `--run` port unless the caller passes `--take-port`
-3. Spawn the dev server under a detached log pump and pipe output to `server.log`
-4. Wait for the server to listen on the configured port
-5. Open Chromium in a named agent-browser session
-6. Start video recording with Playwright screencast
-7. Write validated `.session.json` state atomically and write `metadata.json`
-8. Write a session pointer when `--output` differs from the configured output directory
+1. Acquire the start lock, reject any session that still owns a browser or server, and clear stale state.
+2. Write `metadata.json` in the session directory.
+3. With `--run`, start the server under a log pump and wait for readiness. Without it, require a listening server.
+4. Atomically save `.session.json` with `recordingActive: false`. Write a pointer in the configured output directory if `--output` redirects the session.
+5. Open Chromium under a unique agent-browser session name.
+6. Start video recording and save the active state. Only then can `exec` use the session.
 
-Recording is mandatory. ProofShot rolls back the browser, owned server, state, and partial session directory when startup fails. `--force` only clears a session after lifecycle checks prove that its resources are stale.
+If recording fails, ProofShot tries to close the browser and stop its own server. It keeps the startup logs and metadata. If cleanup fails or startup stops unexpectedly, `proofshot stop` can recover the unfinished session.
 
 ### Exec
 
@@ -94,6 +92,10 @@ Element data capture reads the exact ref with `get box --json`, then reads its t
 ```
 proofshot stop
 ```
+
+For an unfinished session, `stop` takes the start lock and checks ownership and recording state again. It retries pending cleanup without collecting evidence or writing a new proof. If a previous `stop --no-close` left only server cleanup pending, the browser stays open.
+
+For an active recording:
 
 1. Collect console errors and console output from the browser (point-in-time snapshots)
 2. Stop video recording

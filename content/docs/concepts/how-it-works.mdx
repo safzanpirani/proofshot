@@ -44,14 +44,13 @@ ProofShot uses a three-phase model.
 
 `proofshot start` initializes the session:
 
-1. Check if the port is available (fail fast on conflicts)
-2. Spawn the dev server if `--run` is provided, pipe output to `server.log`
-3. Wait for the port to respond (polls every 500ms, 30s timeout)
-4. Open headless Chromium
-5. Start video recording
-6. Write `.session.json` (active session state) and `metadata.json` (git branch/commit, persists after stop)
+1. Check for an active session and write the new run's `metadata.json`.
+2. Start the dev server if you supplied `--run`, or check that your server is listening.
+3. Save the browser session name and server details in `.session.json` before opening Chromium.
+4. Open Chromium and start recording.
+5. Mark the session active so `proofshot exec` can use it.
 
-Recording is mandatory. If it fails after 3 retries, the session aborts.
+If recording fails after three attempts, ProofShot aborts the run and tries to release its resources. If startup times out or cleanup fails, run `proofshot stop` in the same directory. It cleans up the unfinished session without creating proof.
 
 ### Phase 2: Exec (repeated)
 
@@ -73,7 +72,7 @@ Each `proofshot exec` call:
 4. Trims video dead time using ffmpeg (5s buffer before first action, 3s after last). Adjusts all `session-log.json` timestamps by the trim offset.
 5. Scans `server.log` with multi-language regex patterns for errors
 6. Generates `SUMMARY.md` and `viewer.html`
-7. Clears `.session.json`
+7. Clears `.session.json` after cleanup succeeds. If cleanup fails, run `proofshot stop` again to retry the remaining work.
 
 ## Design principles
 
